@@ -1,9 +1,9 @@
-name: Build A235F kernel
+name: Build A235F kernel (Ezzeldine)
 
 # Put this at .github/workflows/build.yml in your fork.
 #
 
-# Actions -> Build A235F kernel -> Run workflow
+# Actions -> Build A235F kernel (Ezzeldine) -> Run workflow
 #   config = baseline       : physwizz defconfig untouched
 #   config = defex-off      : only DEFEX disabled
 #   config = defex-kdp-off  : DEFEX + KDP disabled (for KernelPatch/APatch/FolkPatch)
@@ -48,6 +48,9 @@ jobs:
           sed -i 's|^CONFIG_KSU_MANUAL_HOOK=y|# CONFIG_KSU_MANUAL_HOOK is not set|' $D
           sed -i 's|^source "drivers/kernelsu/Kconfig"|# removed: kernelsu dir absent|' drivers/Kconfig
 
+          # kernel name: 4.19.157-Ezzeldine instead of 4.19.157-physwizz+
+          sed -i 's|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION="-Ezzeldine"|' $D
+
           # smaller + faster
           sed -i 's|^CONFIG_DEBUG_INFO=y|# CONFIG_DEBUG_INFO is not set|' $D
           sed -i 's|^CONFIG_IKHEADERS=y|# CONFIG_IKHEADERS is not set|' $D
@@ -65,7 +68,12 @@ jobs:
           fi
 
           echo "=== final defconfig checks ==="
-          grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KSU_MANUAL_HOOK)=' $D || true
+          grep -E 'CONFIG_(LOCALVERSION|SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KSU_MANUAL_HOOK)=' $D || true
+
+          # clean the git tree, otherwise scripts/setlocalversion appends "+" to the name
+          git add -A
+          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config" || true
+          git status --porcelain | head -5
 
       - name: Build
         run: |
@@ -81,6 +89,8 @@ jobs:
           echo "=== effective .config ==="
           grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS)' out/.config || true
           make -j$(nproc) $COMMON 2>&1 | tee build.log
+          echo "=== kernel release string ==="
+          make -s $COMMON kernelrelease 2>/dev/null || cat out/include/config/kernel.release 2>/dev/null || true
           ls -l out/arch/arm64/boot/
 
       - name: Package TWRP-flashable zip (AnyKernel3)
@@ -88,19 +98,19 @@ jobs:
           set -e
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
           cp out/arch/arm64/boot/Image ak3/Image
-          sed -i 's|^kernel.string=.*|kernel.string=A235F ${{ inputs.config }}|' ak3/anykernel.sh
+          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine ${{ inputs.config }}|' ak3/anykernel.sh
           sed -i 's|^do.devicecheck=1|do.devicecheck=0|' ak3/anykernel.sh
           sed -i 's|^do.systemless=1|do.systemless=0|' ak3/anykernel.sh
           sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' ak3/anykernel.sh
           sed -i 's|^IS_SLOT_DEVICE=1;|IS_SLOT_DEVICE=0;|' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../A235F-${{ inputs.config }}.zip . -x '*.git*' && cd ..
+          cd ak3 && zip -r9 ../A235F-Ezzeldine-${{ inputs.config }}.zip . -x '*.git*' && cd ..
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: a235f-${{ inputs.config }}
           path: |
-            A235F-${{ inputs.config }}.zip
+            A235F-Ezzeldine-${{ inputs.config }}.zip
             out/arch/arm64/boot/Image
             build.log
             out/.config
