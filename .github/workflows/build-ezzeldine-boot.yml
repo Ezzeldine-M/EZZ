@@ -1,0 +1,195 @@
+name: Build A235F kernel (Ezzeldine) + boot.img
+
+# Put this at .github/workflows/build.yml in your fork.
+#
+
+# Commit boot.img.lz4 (preferred, ~40 MB) or boot.img to the REPO ROOT first.
+# Actions -> Build A235F kernel (Ezzeldine) + boot.img -> Run workflow
+#   config = baseline       : physwizz defconfig untouched
+#   config = defex-off      : only DEFEX disabled
+#   config = defex-kdp-off  : DEFEX + KDP disabled (for KernelPatch/APatch/FolkPatch)
+#
+# Outputs: A235F-<config>.zip, Image, build.log, .config
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: 'Kernel config'
+        required: true
+        default: 'defex-kdp-off'
+        type: choice
+        options:
+          - baseline
+          - defex-off
+          - defex-kdp-off
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio flex git kmod libelf-dev \
+            libncurses-dev libssl-dev lz4 make openssl perl python3 \
+            rsync tar xz-utils unzip zip zlib1g-dev zstd
+          sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5
+
+      - name: Patch the tree
+        run: |
+          set -e
+          D=arch/arm64/configs/vendor/a23_eur_open_defconfig
+
+          # KSU off - it is what caused the APatch/FolkPatch bootloops
+          sed -i 's|^CONFIG_KSU=y|# CONFIG_KSU is not set|' $D
+          sed -i 's|^CONFIG_KSU_MANUAL_HOOK=y|# CONFIG_KSU_MANUAL_HOOK is not set|' $D
+          sed -i 's|^source "drivers/kernelsu/Kconfig"|# removed: kernelsu dir absent|' drivers/Kconfig
+
+          # kernel name: 4.19.157-Ezzeldine instead of 4.19.157-physwizz+
+          sed -i 's|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION="-Ezzeldine"|' $D
+
+          # smaller + faster
+          sed -i 's|^CONFIG_DEBUG_INFO=y|# CONFIG_DEBUG_INFO is not set|' $D
+          sed -i 's|^CONFIG_IKHEADERS=y|# CONFIG_IKHEADERS is not set|' $D
+
+          printf '#!/usr/bin/env python3\nimport os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n' > scripts/gcc-wrapper.py
+          chmod +x scripts/gcc-wrapper.py
+
+          if [ "${{ inputs.config }}" != "baseline" ]; then
+            sed -i 's|^CONFIG_SECURITY_DEFEX=y|# CONFIG_SECURITY_DEFEX is not set|' $D
+          fi
+
+          if [ "${{ inputs.config }}" = "defex-kdp-off" ]; then
+            sed -i 's|^CONFIG_KDP_CRED=y|# CONFIG_KDP_CRED is not set|' $D
+            sed -i 's|^CONFIG_KDP_NS=y|# CONFIG_KDP_NS is not set|' $D
+          fi
+
+          echo "=== final defconfig checks ==="
+          grep -E 'CONFIG_(LOCALVERSION|SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KSU_MANUAL_HOOK)=' $D || true
+
+          # clean the git tree, otherwise scripts/setlocalversion appends "+" to the name
+          git add -A
+          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config" || true
+          git status --porcelain | head -5
+
+      - name: Build
+        run: |
+          set -e
+          export ARCH=arm64
+          TC=$PWD/toolchain
+          CROSS=$TC/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-
+          CC=$TC/llvm-arm-toolchain-ship/10.0/bin/clang
+          export LD_LIBRARY_PATH=$TC/llvm-arm-toolchain-ship/10.0/lib:$LD_LIBRARY_PATH
+          mkdir -p out
+          COMMON="-C $PWD O=$PWD/out DTC_EXT=$PWD/tools/dtc CONFIG_BUILD_ARM64_DT_OVERLAY=y ARCH=arm64 CROSS_COMPILE=$CROSS REAL_CC=$CC CLANG_TRIPLE=aarch64-linux-gnu- CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
+          make -j$(nproc) $COMMON vendor/a23_eur_open_defconfig
+          echo "=== effective .config ==="
+          grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS)' out/.config || true
+          make -j$(nproc) $COMMON 2>&1 | tee build.log
+          echo "=== kernel release string ==="
+          make -s $COMMON kernelrelease 2>/dev/null || cat out/include/config/kernel.release 2>/dev/null || true
+          ls -l out/arch/arm64/boot/
+
+      - name: Build boot.img and verify it
+        run: |
+          set -e
+          if [ -f boot.img.lz4 ]; then
+            lz4 -d boot.img.lz4 stock-boot.img
+          elif [ -f boot.img ]; then
+            cp boot.img stock-boot.img
+          else
+            echo "::error::No boot.img.lz4 or boot.img at the repo root."
+            exit 1
+          fi
+          ls -l stock-boot.img
+
+          curl -sSL -o magisk.apk https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+          unzip -o -q magisk.apk lib/x86_64/libmagiskboot.so -d mb
+          chmod +x mb/lib/x86_64/libmagiskboot.so
+          MB=$PWD/mb/lib/x86_64/libmagiskboot.so
+
+          # --- unpack the stock image in a clean dir; the original stays OUTSIDE it ---
+          rm -rf work verify
+          mkdir -p work verify
+          ( cd work
+            $MB unpack -h ../stock-boot.img
+            echo "=== stock components ==="; ls -l
+            echo "=== stock header ==="; cat header 2>/dev/null || true
+            sha256sum kernel ramdisk.cpio 2>/dev/null > ../stock.sha || true
+          )
+          cp work/header stock-header.txt 2>/dev/null || true
+
+          # --- swap in our kernel ---
+          cp out/arch/arm64/boot/Image work/kernel
+          ls -l work/kernel out/arch/arm64/boot/Image
+
+          # --- repack ---
+          ( cd work
+            $MB repack ../stock-boot.img ../boot-custom.img
+          )
+          ls -l boot-custom.img
+
+          # --- verify by unpacking the result again ---
+          ( cd verify
+            $MB unpack -h ../boot-custom.img
+            echo "=== repacked components ==="; ls -l
+            echo "=== repacked header ==="; cat header 2>/dev/null || true
+          )
+          cp verify/header new-header.txt 2>/dev/null || true
+
+          K1=$(sha256sum verify/kernel | cut -d' ' -f1)
+          K2=$(sha256sum out/arch/arm64/boot/Image | cut -d' ' -f1)
+          echo "kernel inside new image : $K1"
+          echo "kernel we built         : $K2"
+          if [ "$K1" != "$K2" ]; then
+            echo "::error::Kernel inside the repacked image does NOT match the built Image."
+            exit 1
+          fi
+
+          if [ -f work/ramdisk.cpio ] && [ -f verify/ramdisk.cpio ]; then
+            R1=$(sha256sum verify/ramdisk.cpio | cut -d' ' -f1)
+            R2=$(sha256sum work/ramdisk.cpio | cut -d' ' -f1)
+            echo "ramdisk in new image: $R1"
+            echo "ramdisk original    : $R2"
+            if [ "$R1" != "$R2" ]; then
+              echo "::error::Ramdisk changed during repack."
+              exit 1
+            fi
+          fi
+
+          echo "=== header diff (stock vs new) ==="
+          diff -u stock-header.txt new-header.txt || true
+
+          echo "=== SEANDROIDENFORCE check ==="
+          grep -ac SEANDROIDENFORCE stock-boot.img || true
+          grep -ac SEANDROIDENFORCE boot-custom.img || true
+
+      - name: Package TWRP-flashable zip (AnyKernel3)
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp out/arch/arm64/boot/Image ak3/Image
+          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine ${{ inputs.config }}|' ak3/anykernel.sh
+          sed -i 's|^do.devicecheck=1|do.devicecheck=0|' ak3/anykernel.sh
+          sed -i 's|^do.systemless=1|do.systemless=0|' ak3/anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' ak3/anykernel.sh
+          sed -i 's|^IS_SLOT_DEVICE=1;|IS_SLOT_DEVICE=0;|' ak3/anykernel.sh
+          cd ak3 && zip -r9 ../A235F-Ezzeldine-${{ inputs.config }}.zip . -x '*.git*' && cd ..
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: a235f-${{ inputs.config }}
+          path: |
+            boot-custom.img
+            A235F-Ezzeldine-${{ inputs.config }}.zip
+            out/arch/arm64/boot/Image
+            build.log
+            out/.config
+            stock-header.txt
+            new-header.txt
+          if-no-files-found: warn
