@@ -4,6 +4,10 @@ name: Build A235F kernel (all seven off) + boot.img
 # It replaces the earlier build-alloff.yml, which stopped at its own guard on
 # CONFIG_STRICT_KERNEL_RWX. Pick it from the Actions list by name.
 #
+# This revision adds one more fix. With SEC_DEBUG off the compile died in init/main.c,
+# because the include of sec_bootstat.h was nested inside the SEC_DEBUG block while the
+# code that needs it is guarded by CONFIG_SEC_BOOTSTAT. See PART 3 below.
+#
 # The stock boot.img.lz4 / boot.img at the repo root is only READ from. It is the
 # template: its header and ramdisk are what every repack is built on. Never replace it.
 #
@@ -36,6 +40,16 @@ name: Build A235F kernel (all seven off) + boot.img
 # "if ARCH_OPTIONAL_KERNEL_RWX" from the prompt and turns the default into "default n".
 # CONFIG_STRICT_MODULE_RWX has the identical default line and is left untouched.
 #
+# SEC_DEBUG also broke one file that has nothing to do with the seven symbols, and that is
+# fixed in the tree too. init/main.c:907 times every initcall under CONFIG_SEC_BOOTSTAT
+# (still on) and uses DEVICE_INIT_TIME_100MS, struct device_init_time_entry and
+# device_init_time_list. All three are defined in include/linux/samsung/sec_bootstat.h,
+# also under CONFIG_SEC_BOOTSTAT - but init/main.c only included that header inside its
+# CONFIG_SEC_DEBUG block, so switching SEC_DEBUG off deleted the definitions and left the
+# users behind. The workflow moves that include out of the block, which is how
+# fs/pstore/ss_platform_log.c already includes it. With SEC_DEBUG=y the compiled result is
+# identical to before; only the placement of the include changes.
+#
 # Guards. Each one prints ::error:: and exits 1, so the job can never hand back a
 # kernel that was not actually changed:
 #   - every symbol must be defined in the tree's Kconfig files before anything is edited
@@ -47,6 +61,13 @@ name: Build A235F kernel (all seven off) + boot.img
 #     prompt and default, and git must report exactly two changed lines in arch/Kconfig
 #   - after "make <defconfig>", out/.config must not contain any of the seven as "=y",
 #     and the final value of all seven is printed into the run log
+#   - before the init/main.c patch, its 4-line include block must appear exactly once, each
+#     of the two header includes exactly once, the two CONFIG_SEC_BOOTSTAT blocks and the
+#     single DEVICE_INIT_TIME_100MS use must still be there, and sec_bootstat.h must really
+#     define the three names; after it, the include must sit directly after the SEC_DEBUG
+#     #endif and git must report exactly one moved line in init/main.c
+#   - the run log and out/.config are uploaded as an artifact when the job fails, so a
+#     compile error can be read in full instead of from a pasted excerpt
 #
 # Actions -> "Build A235F kernel (all seven off) + boot.img" -> Run workflow
 # Outputs: boot-custom-alloff.img, A235F-Ezzeldine-alloff.zip, Image, Image.gz-dtb,
@@ -234,6 +255,114 @@ jobs:
             exit 1
           fi
 
+          # ===== PART 3: init/main.c, which SEC_DEBUG used to keep compiling =====
+          # Turning SEC_DEBUG off stopped the build with:
+          #   init/main.c:923: error: use of undeclared identifier 'DEVICE_INIT_TIME_100MS'
+          #   init/main.c:926: error: invalid application of 'sizeof' to an incomplete
+          #                          type 'struct device_init_time_entry'
+          #   init/main.c:936: error: use of undeclared identifier 'device_init_time_list'
+          #
+          # The block at init/main.c:907 that times initcalls is guarded by
+          # CONFIG_SEC_BOOTSTAT, which stays =y in this build. The three names it uses are
+          # defined in include/linux/samsung/sec_bootstat.h, also under CONFIG_SEC_BOOTSTAT.
+          # The include of that header, however, sat inside init/main.c's
+          # IS_ENABLED(CONFIG_SEC_DEBUG) block, so SEC_DEBUG=n dropped the definitions and
+          # kept the code that uses them. Samsung never hit it because their defconfig has
+          # always shipped SEC_DEBUG=y.
+          #
+          # Fix: include sec_bootstat.h outside the SEC_DEBUG block, exactly as
+          # fs/pstore/ss_platform_log.c does. The header's whole body is inside
+          # #ifdef CONFIG_SEC_BOOTSTAT with static-inline stubs in the #else, so including it
+          # unconditionally is safe for every config, and nothing about the block itself
+          # changes - it compiles as it always did when SEC_DEBUG was on.
+          python3 - <<'BOOTSTAT_INCLUDE'
+          import pathlib, sys
+
+          PATH = "init/main.c"
+          HEADER = "include/linux/samsung/sec_bootstat.h"
+          DBG = "#include <linux/sec_debug.h>"
+          BST = "#include <linux/sec_bootstat.h>"
+          OLD = ["#if IS_ENABLED(CONFIG_SEC_DEBUG)", DBG, BST, "#endif"]
+          NEW = ["#if IS_ENABLED(CONFIG_SEC_DEBUG)", DBG, "#endif", BST]
+
+
+          def fail(msg):
+              print("::error::" + msg)
+              sys.exit(1)
+
+
+          path = pathlib.Path(PATH)
+          if not path.exists():
+              fail("%s is missing - the tree is not what this patch was written for." % PATH)
+          text = path.read_text()
+          trailing_newline = text.endswith("\n")
+          lines = text.splitlines()
+
+          if lines.count(DBG) != 1 or lines.count(BST) != 1:
+              fail("%s must include sec_debug.h and sec_bootstat.h exactly once each (found %d and %d) - refusing to patch blind."
+                   % (PATH, lines.count(DBG), lines.count(BST)))
+
+          hits = [i for i in range(len(lines) - len(OLD) + 1) if lines[i:i + len(OLD)] == OLD]
+          if len(hits) != 1:
+              fail("the expected 4-line include block was found %d times in %s - refusing to patch blind."
+                   % (len(hits), PATH))
+          at = hits[0]
+
+          # the code this restores must still be there and still guarded by SEC_BOOTSTAT
+          if lines.count("#ifdef CONFIG_SEC_BOOTSTAT") != 2:
+              fail("%s no longer has exactly two '#ifdef CONFIG_SEC_BOOTSTAT' blocks - the code moved." % PATH)
+          if sum(l.count("DEVICE_INIT_TIME_100MS") for l in lines) != 1:
+              fail("%s no longer uses DEVICE_INIT_TIME_100MS exactly once - the code moved." % PATH)
+
+          hdr = pathlib.Path(HEADER)
+          if not hdr.exists():
+              fail("%s is missing - the definitions this patch relies on are not there." % HEADER)
+          htext = hdr.read_text()
+          for need in ("#ifdef CONFIG_SEC_BOOTSTAT", "DEVICE_INIT_TIME_100MS",
+                       "struct device_init_time_entry",
+                       "extern struct list_head device_init_time_list"):
+              if need not in htext:
+                  fail("%s does not contain '%s' - the header is not what this patch expects."
+                       % (HEADER, need))
+
+          print("=== %s, include block before (line %d) ===" % (PATH, at + 1))
+          for l in lines[at:at + len(OLD)]:
+              print(l)
+
+          new = lines[:at] + NEW + lines[at + len(OLD):]
+          moved = sum(1 for a, b in zip(lines, new) if a != b)
+          if moved != 2:
+              fail("the patch touched %d lines in %s, expected exactly 2 (one line moved) - aborting."
+                   % (moved, PATH))
+
+          if new[at:at + len(NEW)] != NEW:
+              fail("the include block in %s did not come out as expected." % PATH)
+          if BST in new[at:at + len(NEW) - 1]:
+              fail("sec_bootstat.h is still inside the CONFIG_SEC_DEBUG block in %s." % PATH)
+          if new[new.index(BST) - 1] != "#endif":
+              fail("the sec_bootstat.h include in %s does not directly follow the SEC_DEBUG #endif." % PATH)
+          if sum(1 for l in new if l == BST) != 1:
+              fail("%s ended up with more than one sec_bootstat.h include." % PATH)
+
+          path.write_text("\n".join(new) + ("\n" if trailing_newline else ""))
+          print("=== %s, include block after ===" % PATH)
+          for l in new[at:at + len(NEW)]:
+              print(l)
+          print("=== the code this makes compilable again (all under CONFIG_SEC_BOOTSTAT) ===")
+          for i, l in enumerate(new):
+              if ("CONFIG_SEC_BOOTSTAT" in l or "DEVICE_INIT_TIME_100MS" in l
+                      or "device_init_time_list" in l or "device_init_time_entry" in l):
+                  print("%6d: %s" % (i + 1, l))
+          BOOTSTAT_INCLUDE
+
+          # Guard: git must see exactly one line moved in init/main.c, no more.
+          DIFF=$(git diff --numstat -- init/main.c)
+          echo "git numstat for init/main.c: ${DIFF}"
+          if [ "$(echo "$DIFF" | awk '{print $1" "$2}')" != "1 1" ]; then
+            echo "::error::init/main.c diff is not exactly one moved line (got: ${DIFF}) - refusing to build."
+            exit 1
+          fi
+
           # With the prompt now visible, the defconfig line is authoritative again.
           # Keep it there as well, belt and braces.
           sed -i 's|^CONFIG_STRICT_KERNEL_RWX=y|# CONFIG_STRICT_KERNEL_RWX is not set|' $D
@@ -257,6 +386,7 @@ jobs:
       - name: Build
         run: |
           set -e
+          set -o pipefail
           export ARCH=arm64
           TC=$PWD/toolchain
           CROSS=$TC/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-
@@ -296,6 +426,9 @@ jobs:
             exit 1
           fi
           echo "=== all seven are off in out/.config ==="
+          # informational: the initcall-timing block PART 3 fixed is compiled only when
+          # this is =y, and SEC_DEBUG is now off, which is the combination that used to fail
+          grep -E '^(CONFIG_SEC_BOOTSTAT=y|# CONFIG_SEC_BOOTSTAT is not set)' out/.config || echo 'CONFIG_SEC_BOOTSTAT: not present in .config'
 
           make -j$(nproc) $COMMON 2>&1 | tee build.log
           echo "=== kernel release string ==="
@@ -413,4 +546,14 @@ jobs:
             out/.config
             stock-header.txt
             new-header.txt
+          if-no-files-found: warn
+
+      - name: Upload logs when the build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a235f-alloff-failure-logs
+          path: |
+            build.log
+            out/.config
           if-no-files-found: warn
