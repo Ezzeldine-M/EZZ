@@ -1,30 +1,54 @@
-name: Build A235F kernel (all suspects off) + boot.img
+name: Build A235F kernel (all seven off) + boot.img
 
 # Put this at .github/workflows/build-alloff.yml in your fork.
-# Leave the other workflow files where they are - this one is separate, and you pick
-# it from the Actions list by name.
+# It replaces the earlier build-alloff.yml, which stopped at its own guard on
+# CONFIG_STRICT_KERNEL_RWX. Pick it from the Actions list by name.
 #
 # The stock boot.img.lz4 / boot.img at the repo root is only READ from. It is the
 # template: its header and ramdisk are what every repack is built on. Never replace it.
 #
-# This is the combined test build. It keeps everything that already boots (appended
-# DTB, KernelSU off, DEFEX/KDP off) and switches off, in the same image, every
-# remaining suspect that could kill the kernel before printk:
+# Everything that already boots stays exactly as it is: appended DTB, KernelSU off,
+# DEFEX/KDP off, the same toolchain, the same magiskboot repack and verify steps.
+# The only new thing is the config. Seven symbols off in one image, so one flash
+# tests them all:
 #
 #   CONFIG_RANDOMIZE_BASE      KASLR
 #   CONFIG_SEC_DEBUG           Samsung debug / ramdump core
 #   CONFIG_SEC_PARAM           Samsung param partition
 #   CONFIG_SEC_SYSUP           Samsung system update
 #   CONFIG_KNOX_NCM            Samsung Network Context Module
-#   CONFIG_STRICT_KERNEL_RWX   kernel text read-only (KernelPatch must write text)
-#   CONFIG_ARM64_PAN           Privileged Access Never (payload touches user memory)
+#   CONFIG_STRICT_KERNEL_RWX   kernel rodata made read-only (patched in arch/Kconfig)
+#   CONFIG_ARM64_PAN           Privileged Access Never
 #
-# One flash, all seven. If it still bootloops, none of them was the cause.
-# Each symbol is guarded three ways, so the job can never hand back a kernel that
-# was not actually changed: the symbol must exist in the tree's Kconfig files, it
-# must be off in the defconfig, and the generated out/.config must not say "=y".
+# Six of them are switched off in
+# arch/arm64/configs/vendor/a23_eur_open_defconfig.
 #
-# Actions -> "Build A235F kernel (all suspects off) + boot.img" -> Run workflow
+# The seventh cannot be switched off from the defconfig. In arch/Kconfig its block is
+#
+#   config STRICT_KERNEL_RWX
+#       bool "Make kernel text and rodata read-only" if ARCH_OPTIONAL_KERNEL_RWX
+#       depends on ARCH_HAS_STRICT_KERNEL_RWX
+#       default !ARCH_OPTIONAL_KERNEL_RWX || ARCH_OPTIONAL_KERNEL_RWX_DEFAULT
+#
+# ARCH_OPTIONAL_KERNEL_RWX and ARCH_OPTIONAL_KERNEL_RWX_DEFAULT are both def_bool n on
+# arm64, so the default evaluates to y and the prompt is hidden - the defconfig line is
+# ignored. This workflow therefore patches that one block: it drops
+# "if ARCH_OPTIONAL_KERNEL_RWX" from the prompt and turns the default into "default n".
+# CONFIG_STRICT_MODULE_RWX has the identical default line and is left untouched.
+#
+# Guards. Each one prints ::error:: and exits 1, so the job can never hand back a
+# kernel that was not actually changed:
+#   - every symbol must be defined in the tree's Kconfig files before anything is edited
+#   - after the defconfig edit the six must read "# CONFIG_... is not set"
+#   - before the Kconfig patch, the exact prompt line must exist and the old default
+#     line must appear exactly twice (kernel + module)
+#   - after it, the STRICT_KERNEL_RWX block must hold "default n" and no
+#     ARCH_OPTIONAL_KERNEL_RWX, the STRICT_MODULE_RWX block must still hold the original
+#     prompt and default, and git must report exactly two changed lines in arch/Kconfig
+#   - after "make <defconfig>", out/.config must not contain any of the seven as "=y",
+#     and the final value of all seven is printed into the run log
+#
+# Actions -> "Build A235F kernel (all seven off) + boot.img" -> Run workflow
 # Outputs: boot-custom-alloff.img, A235F-Ezzeldine-alloff.zip, Image, Image.gz-dtb,
 #          build.log, .config, stock-header.txt, new-header.txt
 
@@ -74,10 +98,9 @@ jobs:
             echo 'CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y' >> $D
           fi
 
-          # ===== THE COMBINED CHANGE =====
-          # Every remaining suspect off, in one image. One flash tests them all.
+          # ===== PART 1: the six that the defconfig can switch off =====
           # Guard 1: the symbol must really exist in this tree's Kconfig files.
-          # Guard 2: it must be off in the defconfig after the edit.
+          # Guard 2: it must read "is not set" in the defconfig after the edit.
           # Guard 3 (in the Build step): out/.config must not say "=y".
           while IFS='|' read -r SYM WHY; do
             [ -n "$SYM" ] || continue
@@ -104,9 +127,120 @@ jobs:
           CONFIG_SEC_PARAM|Samsung param partition
           CONFIG_SEC_SYSUP|Samsung system update
           CONFIG_KNOX_NCM|Samsung Network Context Module
-          CONFIG_STRICT_KERNEL_RWX|kernel text made read-only, KernelPatch must write to it
-          CONFIG_ARM64_PAN|Privileged Access Never, the payload touches user memory
+          CONFIG_ARM64_PAN|Privileged Access Never
           OFFLIST
+
+          # ===== PART 2: the seventh, which only arch/Kconfig can switch off =====
+          # Its prompt is hidden behind ARCH_OPTIONAL_KERNEL_RWX and its default
+          # evaluates to y on arm64, so the defconfig line is ignored. Patch that one
+          # block: unhide the prompt, flip the default. Nothing else in arch/Kconfig
+          # may change - the STRICT_MODULE_RWX block carries the identical default
+          # line and must stay exactly as it is.
+          python3 - <<'KCONFIG_PATCH'
+          import pathlib, sys
+
+          PATH = "arch/Kconfig"
+          KERNEL = "config STRICT_KERNEL_RWX"
+          MODULE = "config STRICT_MODULE_RWX"
+          PROMPT_OLD = 'bool "Make kernel text and rodata read-only" if ARCH_OPTIONAL_KERNEL_RWX'
+          PROMPT_NEW_FRAGMENT = " if ARCH_OPTIONAL_KERNEL_RWX"
+          DEFAULT_OLD = "default !ARCH_OPTIONAL_KERNEL_RWX || ARCH_OPTIONAL_KERNEL_RWX_DEFAULT"
+          DEFAULT_NEW = "default n"
+
+
+          def fail(msg):
+              print("::error::" + msg)
+              sys.exit(1)
+
+
+          def module_intact(block_lines):
+              """The module block keeps its own prompt (its wording differs) and the shared default."""
+              return (DEFAULT_OLD in block_lines
+                      and any("if ARCH_OPTIONAL_KERNEL_RWX" in l for l in block_lines))
+
+
+          path = pathlib.Path(PATH)
+          text = path.read_text()
+          trailing_newline = text.endswith("\n")
+          lines = text.splitlines()
+          flat = [l.strip() for l in lines]
+
+
+          def block(name):
+              """(start, end) line indexes of one Kconfig block."""
+              if name not in flat:
+                  fail("%s has no '%s' block - refusing to patch blind." % (PATH, name))
+              start = flat.index(name)
+              end = start + 1
+              while end < len(lines) and (lines[end] == "" or lines[end][0] in " \t"):
+                  end += 1
+              return start, end
+
+
+          k_start, k_end = block(KERNEL)
+          m_start, m_end = block(MODULE)
+
+          if flat.count(DEFAULT_OLD) != 2:
+              fail("expected the old STRICT_*_RWX default line exactly twice in %s, found %d - the tree is not what this patch was written for."
+                   % (PATH, flat.count(DEFAULT_OLD)))
+          if PROMPT_OLD not in flat[k_start:k_end]:
+              fail("the STRICT_KERNEL_RWX prompt line in %s is not the expected '%s' - refusing to patch blind." % (PATH, PROMPT_OLD))
+          if DEFAULT_OLD not in flat[k_start:k_end]:
+              fail("the STRICT_KERNEL_RWX default line in %s is not the expected one - refusing to patch blind." % PATH)
+          if not module_intact(flat[m_start:m_end]):
+              fail("the STRICT_MODULE_RWX block in %s does not look the way it did - the block lookup is wrong, stopping." % PATH)
+
+          print("=== arch/Kconfig, STRICT_KERNEL_RWX before ===")
+          for line in lines[k_start:k_end]:
+              print(line)
+
+          new = list(lines)
+          for i in range(k_start, k_end):
+              if flat[i] == PROMPT_OLD:
+                  new[i] = new[i].replace(PROMPT_NEW_FRAGMENT, "")
+              elif flat[i] == DEFAULT_OLD:
+                  indent = new[i][:len(new[i]) - len(new[i].lstrip())]
+                  new[i] = indent + DEFAULT_NEW
+
+          changed = [i for i in range(len(lines)) if new[i] != lines[i]]
+          if len(changed) != 2:
+              fail("the patch touched %d lines in %s, expected exactly 2 - aborting." % (len(changed), PATH))
+
+          k_block = [l.strip() for l in new[k_start:k_end]]
+          if any("ARCH_OPTIONAL_KERNEL_RWX" in l for l in k_block):
+              fail("the STRICT_KERNEL_RWX block in %s still mentions ARCH_OPTIONAL_KERNEL_RWX after the patch." % PATH)
+          if DEFAULT_NEW not in k_block:
+              fail("the STRICT_KERNEL_RWX block in %s does not carry '%s' after the patch." % (PATH, DEFAULT_NEW))
+          m_block = [l.strip() for l in new[m_start:m_end]]
+          if not module_intact(m_block):
+              fail("the STRICT_MODULE_RWX block in %s changed - it must be left untouched." % PATH)
+
+          path.write_text("\n".join(new) + ("\n" if trailing_newline else ""))
+
+          print("=== arch/Kconfig, STRICT_KERNEL_RWX after ===")
+          for line in new[k_start:k_end]:
+              print(line)
+          print("patched lines: %s" % ", ".join(str(i + 1) for i in changed))
+          print("=== arch/Kconfig, STRICT_MODULE_RWX (must be untouched) ===")
+          for line in new[m_start:m_end]:
+              print(line)
+          KCONFIG_PATCH
+
+          # Guard: git must see exactly two changed lines in arch/Kconfig, no more.
+          DIFF=$(git diff --numstat -- arch/Kconfig)
+          echo "git numstat for arch/Kconfig: ${DIFF}"
+          if [ "$(echo "$DIFF" | awk '{print $1" "$2}')" != "2 2" ]; then
+            echo "::error::arch/Kconfig diff is not exactly two changed lines (got: ${DIFF}) - refusing to build."
+            exit 1
+          fi
+
+          # With the prompt now visible, the defconfig line is authoritative again.
+          # Keep it there as well, belt and braces.
+          sed -i 's|^CONFIG_STRICT_KERNEL_RWX=y|# CONFIG_STRICT_KERNEL_RWX is not set|' $D
+          if ! grep -qxE "# CONFIG_STRICT_KERNEL_RWX is not set" $D; then
+            echo "# CONFIG_STRICT_KERNEL_RWX is not set" >> $D
+          fi
+          echo "defconfig now says: $(grep -E '^# CONFIG_STRICT_KERNEL_RWX is not set$' $D)"
 
           printf '#!/usr/bin/env python3\nimport os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n' > scripts/gcc-wrapper.py
           chmod +x scripts/gcc-wrapper.py
@@ -118,7 +252,7 @@ jobs:
           grep -E 'CONFIG_(LOCALVERSION|SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|BUILD_ARM64_APPENDED_DTB_IMAGE|RANDOMIZE_BASE|SEC_DEBUG|SEC_PARAM|SEC_SYSUP|KNOX_NCM|STRICT_KERNEL_RWX|ARM64_PAN)' $D || true
 
           git add -A
-          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config" || true
+          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config: all seven suspects off" || true
 
       - name: Build
         run: |
@@ -134,9 +268,9 @@ jobs:
           echo "=== effective .config (the bits that matter) ==="
           grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS|BUILD_ARM64_APPENDED_DTB_IMAGE)' out/.config || true
 
-          # ===== proof that the combined change took effect =====
-          # Prints the final value of every suspect from the generated .config, and
-          # stops the job if any of them is still enabled.
+          # ===== proof that the change took effect =====
+          # Prints the final value of all seven from the generated .config and stops
+          # the job if any of them is still enabled.
           FAIL=0
           while IFS='|' read -r SYM WHY; do
             [ -n "$SYM" ] || continue
@@ -154,13 +288,15 @@ jobs:
           CONFIG_SEC_PARAM|Samsung param partition
           CONFIG_SEC_SYSUP|Samsung system update
           CONFIG_KNOX_NCM|Samsung Network Context Module
-          CONFIG_STRICT_KERNEL_RWX|kernel text made read-only, KernelPatch must write to it
-          CONFIG_ARM64_PAN|Privileged Access Never, the payload touches user memory
+          CONFIG_STRICT_KERNEL_RWX|kernel rodata made read-only
+          CONFIG_ARM64_PAN|Privileged Access Never
           OFFLIST
           if [ "$FAIL" -ne 0 ]; then
             echo "::error::At least one symbol is still enabled in out/.config - refusing to build an image that does not contain the change."
             exit 1
           fi
+          echo "=== all seven are off in out/.config ==="
+
           make -j$(nproc) $COMMON 2>&1 | tee build.log
           echo "=== kernel release string ==="
           cat out/include/config/kernel.release 2>/dev/null || true
