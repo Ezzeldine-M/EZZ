@@ -1,16 +1,18 @@
-name: Build A235F kernel (RWX+KASLR off) + boot.img
+name: Build A235F kernel (RWX off only) + boot.img
 
 # Put this at .github/workflows/build-alloff.yml in your fork.
 #
-# Third image in the bisect. The two before it:
-#   all-eight-off  compiled, linked, and hung on the Samsung splash with no root patch
-#   hardening-off  (this workflow's previous content) hung on the same splash, flashed
-#                  as the AnyKernel3 zip, so the delivery method is not the cause
-# Neither reached the boot animation. That leaves the four hardening symbols as the only
-# suspects, and this build splits them in half:
+# Fourth image in the bisect, and the last one worth building: RWX off, everything else
+# back at stock. What the three before it did:
+#   all-eight-off   compiled, linked, hung on the Samsung splash (raw boot.img)
+#   hardening-off   hung on the same splash, flashed as the AnyKernel3 zip
+#   rwx-kaslr       hung on the same splash, so PAN was innocent
+# No crash log anywhere: his pstore only carries pmsg-ramoops-0, which is user-space
+# pmsg, not the kernel console. So the bisect is the only instrument left, and one
+# symbol remains:
 #
-#   CONFIG_RANDOMIZE_BASE      KASLR                              -> off
 #   CONFIG_STRICT_KERNEL_RWX   kernel text/rodata read-only       -> off (patched in arch/Kconfig)
+#   CONFIG_RANDOMIZE_BASE      KASLR                              -> stock value (=y), NOT touched
 #   CONFIG_ARM64_PAN           Privileged Access Never, hardware  -> stock value (=y), NOT touched
 #   CONFIG_ARM64_SW_TTBR0_PAN  Privileged Access Never, TTBR0_EL1 -> stock value (=y), NOT touched
 #
@@ -19,13 +21,13 @@ name: Build A235F kernel (RWX+KASLR off) + boot.img
 #   CONFIG_SEC_SYSUP           Samsung system update              -> left =y
 #   CONFIG_KNOX_NCM            Samsung Network Context Module     -> left =y
 #
-# Why PAN is back on: with PAN off in both forms the kernel runs in the ordinary
-# "no PAN" configuration, which is a state the stock kernel on this SoC never boots in.
-# If this image hangs as well, PAN was innocent and the next step is KASLR alone. If it
-# boots, the culprit is one of the two PAN symbols and the next image turns them off one
-# at a time.
+# Why this is the image that matters: a runtime kernel patcher writes into kernel text
+# and rodata after boot. STRICT_KERNEL_RWX is the symbol that makes those pages
+# read-only, so if it is the one that stops the boot, the answer for his goal is
+# different from "the kernel cannot be hardened". KASLR is a relocation, not a
+# protection, and the patcher does not need PAN off. This image keeps both.
 #
-# Nothing else changed from the build that compiled and produced a verified boot.img:
+# Nothing else changed from the builds that compiled and produced a verified boot.img:
 # appended DTB, KernelSU off, DEFEX/KDP off, the same toolchain, the same magiskboot
 # repack and verify steps, and the four Samsung symbols untouched so no stub file is
 # needed and no init/main.c or Makefile edit comes back.
@@ -35,23 +37,22 @@ name: Build A235F kernel (RWX+KASLR off) + boot.img
 #
 # Guards, each printing ::error:: and exiting 1, so the job can never hand back a kernel
 # that was not actually changed:
-#   - PART 0 proves in the tree, before anything is edited, that KASLR and the
-#     STRICT_KERNEL_RWX block are where this workflow expects them, and that the PAN
-#     code paths are intact
-#   - PART 1 switches KASLR off in the defconfig; PART 1b proves git shows no change to
-#     either PAN line, so they stay at the value the tree ships with
+#   - PART 0 proves in the tree, before anything is edited, that KASLR is declared and
+#     the STRICT_KERNEL_RWX block still has the shape the patch rewrites
+#   - PART 1 proves git shows no change to the KASLR line or either PAN line, so all
+#     three stay at the value the tree ships with
 #   - PART 2 patches the arch/Kconfig STRICT_KERNEL_RWX block and proves git sees exactly
 #     two changed lines there, with the STRICT_MODULE_RWX block untouched
 #   - PART 3 proves the four Samsung symbols are still =y and still compiled
-#   - after "make <defconfig>", out/.config must show KASLR and RWX off, both PAN symbols
-#     =y, and all four Samsung symbols =y
+#   - after "make <defconfig>", out/.config must show RWX off, and KASLR, both PAN
+#     symbols and the four Samsung symbols all =y
 #   - the run log and out/.config are uploaded as an artifact when the job fails, so a
 #     compile error can be read in full instead of from a pasted excerpt
 #
-# Actions -> "Build A235F kernel (RWX+KASLR off) + boot.img" -> Run workflow
-# Outputs: boot-custom-rwx-kaslr.img, A235F-Ezzeldine-rwx-kaslr.zip, Image,
+# Actions -> "Build A235F kernel (RWX off only) + boot.img" -> Run workflow
+# Outputs: boot-custom-rwx-off.img, A235F-Ezzeldine-rwx-off.zip, Image,
 #          Image.gz-dtb, build.log, .config, stock-header.txt, new-header.txt
-# Artifact: a235f-rwx-kaslr
+# Artifact: a235f-rwx-off
 
 on:
   workflow_dispatch:
@@ -100,18 +101,13 @@ jobs:
           fi
 
 
-          # ===== PART 0: the two, checked in the tree before anything is edited =====
-          # This build switches off KASLR in the defconfig and RWX in arch/Kconfig, and
-          # touches neither PAN symbol. Before either edit the tree is checked: KASLR must
-          # be declared once and selected by nothing, and the STRICT_KERNEL_RWX block must
-          # still have the shape the patch rewrites. The PAN code paths are checked too,
-          # so a tree that drifted under them fails here by name.
+          # ===== PART 0: the one, checked in the tree before anything is edited =====
+          # This build switches off RWX in arch/Kconfig and touches nothing else: KASLR
+          # and both PAN symbols keep the value the tree ships with. Before the patch the
+          # tree is checked: KASLR must still be declared once, and the STRICT_KERNEL_RWX
+          # block must still have the shape the patch rewrites. The KASLR and PAN code
+          # paths are checked too, so a tree that drifted under them fails here by name.
           for SYM in RANDOMIZE_BASE; do
-            if grep -rn --include='Kconfig*' --exclude-dir=.git --exclude-dir=Documentation \
-                 "select[[:space:]]\+$SYM\$" . ; then
-              echo "::error::something selects CONFIG_$SYM - the defconfig line alone would not switch it off."
-              exit 1
-            fi
             if [ "$(grep -cE "^[[:space:]]*config[[:space:]]+$SYM\$" arch/arm64/Kconfig)" != "1" ]; then
               echo "::error::arch/arm64/Kconfig does not declare 'config $SYM' exactly once - the tree is not what this workflow was written for."
               exit 1
@@ -267,49 +263,33 @@ jobs:
                   print("::error::" + p)
               sys.exit(1)
 
-          print("PART 0 ok: KASLR and the STRICT_KERNEL_RWX block are where this build")
-          print("           expects them, and the PAN code paths are intact - this build leaves")
-          print("           both PAN symbols at their stock value and never reaches their #else.")
+          print("PART 0 ok: the STRICT_KERNEL_RWX block is where this build expects it, and")
+          print("           the KASLR and PAN code paths are intact - this build leaves KASLR and")
+          print("           both PAN symbols at their stock value and switches only RWX off.")
           HARDEN_CHECK
 
-          # ===== PART 1: the one the defconfig switches off =====
-          # Guard 1: the symbol must really exist in this tree's Kconfig files.
-          # Guard 2: it must read "is not set" in the defconfig after the edit.
-          # Guard 3 (in the Build step): out/.config must not say "=y".
-          while IFS='|' read -r SYM WHY; do
-            [ -n "$SYM" ] || continue
+          # ===== PART 1: the three this build leaves at the stock defconfig value =====
+          # Nothing in the defconfig is switched off here: KASLR and both PAN symbols keep
+          # exactly what the tree ships. Proven rather than assumed - each symbol must
+          # still be declared in this tree's Kconfig files, and git must show no change to
+          # its defconfig line. An edit copied in from an earlier workflow fails here in
+          # seconds instead of producing an image that is not the one this build claims.
+          for SYM in CONFIG_RANDOMIZE_BASE CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
             NAME=${SYM#CONFIG_}
             if ! grep -rqE "^[[:space:]]*(menu)?config[[:space:]]+$NAME\$" \
                  --include='Kconfig*' --exclude-dir=.git --exclude-dir=out \
                  --exclude-dir=Documentation . ; then
-              echo "::error::$SYM ($WHY) is not defined anywhere in this tree's Kconfig files - refusing to guess."
+              echo "::error::$SYM is not defined anywhere in this tree's Kconfig files - refusing to guess."
               exit 1
             fi
-            sed -i "s|^$SYM=y\$|# $SYM is not set|" $D
-            if grep -qE "^$SYM=y" $D; then
-              echo "::error::$SYM ($WHY) is still =y in $D - the sed did not match."
+            if git diff -U0 -- $D | grep -E "^[-+]$SYM=" ; then
+              echo "::error::this build must leave $SYM at the stock defconfig value, but the line changed."
               exit 1
             fi
-            if ! grep -qxE "# $SYM is not set" $D; then
-              echo "# $SYM is not set" >> $D
-              echo "note: $SYM was not listed in the defconfig at all - appended the 'is not set' line."
-            fi
-            echo "defconfig now says: $(grep -E "^# $SYM is not set$" $D)"
-          done <<'OFFLIST'
-          CONFIG_RANDOMIZE_BASE|KASLR
-          OFFLIST
+            echo "stock, untouched: $(grep -E "^$SYM=" $D || echo "(not listed in the defconfig, so its Kconfig default applies)")"
+          done
 
-          # ===== PART 1b: both PAN symbols must be exactly as the tree ships them =====
-          # This build leaves PAN on in both forms. Proven rather than assumed: git must
-          # show no change to either line in the defconfig. Anything else here means an
-          # old edit was copied in, and the image would not be the image this build claims.
-          if git diff -U0 -- $D | grep -E '^[-+]CONFIG_ARM64_(PAN|SW_TTBR0_PAN)=' ; then
-            echo "::error::this build must not touch CONFIG_ARM64_PAN or CONFIG_ARM64_SW_TTBR0_PAN, but the defconfig line changed."
-            exit 1
-          fi
-          echo "PAN left at the stock defconfig value: $(grep -E '^CONFIG_ARM64_(PAN|SW_TTBR0_PAN)=' $D | tr '\n' ' ')"
-
-          # ===== PART 2: the second, which only arch/Kconfig can switch off =====
+          # ===== PART 2: the one, which only arch/Kconfig can switch off =====
           python3 - <<'KCONFIG_PATCH'
           import pathlib, sys
 
@@ -502,7 +482,7 @@ jobs:
           git status --porcelain
 
           git add -A
-          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config: RWX+KASLR off, PAN at stock, Samsung four untouched" || true
+          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config: RWX off only, KASLR and PAN at stock, Samsung four untouched" || true
 
       - name: Build
         run: |
@@ -520,9 +500,9 @@ jobs:
           grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS|BUILD_ARM64_APPENDED_DTB_IMAGE)' out/.config || true
 
           # ===== proof that the change took effect, and that nothing else moved =====
-          # Prints the final value of all eight from the generated .config. KASLR and RWX
-          # must be off, both PAN symbols must be =y the way the tree ships them, and the
-          # four Samsung symbols must still be =y.
+          # Prints the final value of all eight from the generated .config. RWX must be
+          # off; KASLR, both PAN symbols and the four Samsung symbols must all still be =y
+          # the way the tree ships them.
           FAIL=0
           while IFS='|' read -r SYM WHY; do
             [ -n "$SYM" ] || continue
@@ -535,14 +515,13 @@ jobs:
               echo "$SYM: absent from .config (its dependencies are unmet, so it is off)"
             fi
           done <<'OFFLIST'
-          CONFIG_RANDOMIZE_BASE|KASLR
           CONFIG_STRICT_KERNEL_RWX|kernel rodata made read-only
           OFFLIST
           if [ "$FAIL" -ne 0 ]; then
-            echo "::error::At least one of the two is still enabled in out/.config - refusing to build an image that does not contain the change."
+            echo "::error::CONFIG_STRICT_KERNEL_RWX is still enabled in out/.config - refusing to build an image that does not contain the change."
             exit 1
           fi
-          echo "=== the two hardening symbols are off in out/.config ==="
+          echo "=== the one hardening symbol is off in out/.config ==="
 
           echo "=== the four Samsung symbols must still be =y ==="
           for SYM in CONFIG_SEC_DEBUG CONFIG_SEC_PARAM CONFIG_SEC_SYSUP CONFIG_KNOX_NCM; do
@@ -557,12 +536,12 @@ jobs:
             exit 1
           fi
 
-          echo "=== the two PAN symbols are at their stock value (both =y) ==="
-          for SYM in CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
+          echo "=== KASLR and both PAN symbols are at their stock value (=y) ==="
+          for SYM in CONFIG_RANDOMIZE_BASE CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
             if grep -qxE "$SYM=y" out/.config; then
-              echo "$SYM=y   <-- stock value, this build does not touch PAN"
+              echo "$SYM=y   <-- stock value, this build does not touch it"
             else
-              echo "::error::$SYM is not =y in out/.config - this build must leave both PAN symbols at the stock defconfig value."
+              echo "::error::$SYM is not =y in out/.config - this build must leave KASLR and both PAN symbols at the stock defconfig value."
               FAIL=1
             fi
           done
@@ -570,7 +549,7 @@ jobs:
             exit 1
           fi
 
-          echo "=== the symbols RANDOMIZE_BASE takes with it (expected, not a fault) ==="
+          echo "=== the symbols KASLR brings with it (back on, as stock) ==="
           grep -E '^(CONFIG_RELOCATABLE|CONFIG_ARM64_MODULE_PLTS)=' out/.config || echo "RELOCATABLE / ARM64_MODULE_PLTS: not set"
           echo "=== PAN state in out/.config ==="
           grep -E 'CONFIG_ARM64_(PAN|SW_TTBR0_PAN|UAO)' out/.config || true
@@ -623,13 +602,13 @@ jobs:
           ls -l work/kernel out/arch/arm64/boot/Image.gz-dtb
 
           ( cd work
-            $MB repack ../stock-boot.img ../boot-custom-rwx-kaslr.img
+            $MB repack ../stock-boot.img ../boot-custom-rwx-off.img
           )
-          ls -l boot-custom-rwx-kaslr.img
+          ls -l boot-custom-rwx-off.img
 
           # --- verify by unpacking the result again ---
           ( cd verify
-            $MB unpack -h ../boot-custom-rwx-kaslr.img
+            $MB unpack -h ../boot-custom-rwx-off.img
             echo "=== repacked components ==="; ls -l
             echo "=== repacked header ==="; cat header 2>/dev/null || true
           )
@@ -673,20 +652,20 @@ jobs:
           set -e
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
           cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
-          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine rwx-kaslr|' ak3/anykernel.sh
+          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine rwx-off|' ak3/anykernel.sh
           sed -i 's|^do.devicecheck=1|do.devicecheck=0|' ak3/anykernel.sh
           sed -i 's|^do.systemless=1|do.systemless=0|' ak3/anykernel.sh
           sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' ak3/anykernel.sh
           sed -i 's|^IS_SLOT_DEVICE=1;|IS_SLOT_DEVICE=0;|' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../A235F-Ezzeldine-rwx-kaslr.zip . -x '*.git*' && cd ..
+          cd ak3 && zip -r9 ../A235F-Ezzeldine-rwx-off.zip . -x '*.git*' && cd ..
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: a235f-rwx-kaslr
+          name: a235f-rwx-off
           path: |
-            boot-custom-rwx-kaslr.img
-            A235F-Ezzeldine-rwx-kaslr.zip
+            boot-custom-rwx-off.img
+            A235F-Ezzeldine-rwx-off.zip
             out/arch/arm64/boot/Image
             out/arch/arm64/boot/Image.gz-dtb
             build.log
@@ -699,7 +678,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: a235f-rwx-kaslr-failure-logs
+          name: a235f-rwx-off-failure-logs
           path: |
             build.log
             out/.config
