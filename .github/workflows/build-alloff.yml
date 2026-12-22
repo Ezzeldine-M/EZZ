@@ -1,38 +1,43 @@
-name: Build A235F kernel (all eight off) + boot.img
+name: Build A235F kernel (hardening off) + boot.img
 
-# Put this at .github/workflows/build-alloff.yml in your fork.
-# It replaces the earlier build-alloff.yml, which stopped at its own guard on
-# CONFIG_STRICT_KERNEL_RWX. Pick it from the Actions list by name.
+# Put this at .github/workflows/build-harden.yml in your fork.
 #
-# Two things are new here.
-#   1. CONFIG_ARM64_SW_TTBR0_PAN joins the list, so PAN is off in both of its forms,
-#      hardware and TTBR0 switching.
-#   2. The link used to stop with undefined symbols once SEC_DEBUG and KNOX_NCM went
-#      off. PART 4 writes drivers/samsung/sec_stubs.c, which supplies exactly those
-#      symbols, and PART 0 proves in the tree that the new eighth symbol takes none
-#      away with it.
+# This is the step back from the eight-symbol all-off build. That image compiled,
+# linked, and bootlooped with no root patch applied at all, so at least one of the
+# eight breaks the boot by itself. This build turns off only the four hardening
+# symbols and leaves every Samsung symbol at its defconfig value, so the result
+# splits the question in two: if it boots, the Samsung four were innocent and the
+# bisect runs inside the hardening four; if it bootloops, the next image is the
+# stock-config build with none of the eight.
+#
+#   CONFIG_RANDOMIZE_BASE      KASLR                              -> off
+#   CONFIG_STRICT_KERNEL_RWX   kernel text/rodata read-only       -> off (patched in arch/Kconfig)
+#   CONFIG_ARM64_PAN           Privileged Access Never, hardware  -> off
+#   CONFIG_ARM64_SW_TTBR0_PAN  Privileged Access Never, TTBR0_EL1 -> off
+#
+#   CONFIG_SEC_DEBUG           Samsung debug / ramdump core       -> left =y
+#   CONFIG_SEC_PARAM           Samsung param partition            -> left =y
+#   CONFIG_SEC_SYSUP           Samsung system update              -> left =y
+#   CONFIG_KNOX_NCM            Samsung Network Context Module     -> left =y
+#
+# What that buys: drivers/samsung/debug/ and net/ncm/ stay in the build, so the six
+# symbols that the all-off workflow had to stub (check_ncm_flag,
+# check_intermediate_flag, get_intermediate_timeout, knox_collect_conntrack_data,
+# device_init_time_list, sec_boot_stat_add) are all supplied by their real files.
+# There is no stub file here, no init/main.c include patch and no
+# drivers/samsung/Makefile edit. Those three parts are gone, not commented out.
+#
+# What it costs: PAN off in both forms and KASLR off is not a supported kernel
+# configuration. This is a bisect image, not a daily driver.
 #
 # The stock boot.img.lz4 / boot.img at the repo root is only READ from. It is the
 # template: its header and ramdisk are what every repack is built on. Never replace it.
 #
 # Everything that already boots stays exactly as it is: appended DTB, KernelSU off,
 # DEFEX/KDP off, the same toolchain, the same magiskboot repack and verify steps.
-# The only new thing is the config. Eight symbols off in one image, so one flash
-# tests them all:
 #
-#   CONFIG_RANDOMIZE_BASE      KASLR
-#   CONFIG_SEC_DEBUG           Samsung debug / ramdump core
-#   CONFIG_SEC_PARAM           Samsung param partition
-#   CONFIG_SEC_SYSUP           Samsung system update
-#   CONFIG_KNOX_NCM            Samsung Network Context Module
-#   CONFIG_STRICT_KERNEL_RWX   kernel rodata made read-only (patched in arch/Kconfig)
-#   CONFIG_ARM64_PAN           Privileged Access Never, hardware form
-#   CONFIG_ARM64_SW_TTBR0_PAN  Privileged Access Never, TTBR0_EL1 switching form
-#
-# Seven of them are switched off in
-# arch/arm64/configs/vendor/a23_eur_open_defconfig.
-#
-# The eighth cannot be switched off from the defconfig. In arch/Kconfig its block is
+# Three of the four come from the defconfig. The fourth cannot: in arch/Kconfig its
+# block is
 #
 #   config STRICT_KERNEL_RWX
 #       bool "Make kernel text and rodata read-only" if ARCH_OPTIONAL_KERNEL_RWX
@@ -41,78 +46,56 @@ name: Build A235F kernel (all eight off) + boot.img
 #
 # ARCH_OPTIONAL_KERNEL_RWX and ARCH_OPTIONAL_KERNEL_RWX_DEFAULT are both def_bool n on
 # arm64, so the default evaluates to y and the prompt is hidden - the defconfig line is
-# ignored. This workflow therefore patches that one block: it drops
-# "if ARCH_OPTIONAL_KERNEL_RWX" from the prompt and turns the default into "default n".
-# CONFIG_STRICT_MODULE_RWX has the identical default line and is left untouched.
+# ignored. This workflow patches that one block: it drops "if ARCH_OPTIONAL_KERNEL_RWX"
+# from the prompt and turns the default into "default n". CONFIG_STRICT_MODULE_RWX has
+# the identical default line and is left untouched.
 #
-# SEC_DEBUG also broke one file that has nothing to do with the eight symbols, and that
-# is fixed in the tree too. init/main.c:907 times every initcall under
-# CONFIG_SEC_BOOTSTAT (still on) and uses DEVICE_INIT_TIME_100MS, struct
-# device_init_time_entry and device_init_time_list. All three are defined in
-# include/linux/samsung/sec_bootstat.h, also under CONFIG_SEC_BOOTSTAT - but init/main.c
-# only included that header inside its CONFIG_SEC_DEBUG block, so switching SEC_DEBUG
-# off deleted the definitions and left the users behind. The workflow moves that include
-# out of the block, which is how fs/pstore/ss_platform_log.c already includes it. With
-# SEC_DEBUG=y the compiled result is identical to before; only the placement of the
-# include changes.
+# On arm64 STRICT_KERNEL_RWX only remaps .rodata inside kernel_init, long after the
+# first printk, so it cannot be the thing that stops a boot. It is switched off here
+# because the all-off image had it off and the bisect needs the same set.
 #
-# The second PAN symbol, checked in the tree rather than assumed:
-#   - arch/arm64/Kconfig declares it as a plain bool: no default, no depends, no select,
-#     and no other Kconfig file in the tree selects it. Leaving the line out is all it
-#     takes, so the defconfig line is authoritative.
-#   - Every piece of its code is inside #ifdef CONFIG_ARM64_SW_TTBR0_PAN and every one of
-#     those has a working #else: uaccess.h falls back to uaccess_ttbr0_disable() and
-#     uaccess_ttbr0_enable() returning false, asm-uaccess.h to empty asm macros,
-#     kernel-pgtable.h to RESERVED_TTBR0_SIZE 0, mmu_context.h to an empty
-#     update_saved_ttbr0(), thread_info.h drops the ttbr0 field (and asm-offsets.c keeps
-#     TSK_TI_TTBR0 inside the same guard), setup.c skips its init_task line, and the
-#     entry.S and mm/proc.S blocks carry the same #ifdef.
-#   - With neither PAN symbol set the kernel is in the ordinary "no PAN" mainline
-#     configuration: user access is plain loads and stores (or LDTR/STTR where the CPU
-#     reports UAO), __uaccess_disable/enable become no-ops, and system_uses_ttbr0_pan()
-#     is a constant false.
-#   - PART 0 re-checks all of that in this tree before anything is edited, so a tree that
-#     no longer matches stops the job with a named reason instead of failing at the link.
-#
-# The six symbols the two configs take away, and why only six (PART 4 supplies them):
-#   CONFIG_KNOX_NCM=n drops net/ncm/ncm.c. net/core/sock.c, net/ipv4/udp.c and
-#   net/netfilter/nf_conntrack_core.c are always built and still call check_ncm_flag,
-#   check_intermediate_flag, get_intermediate_timeout and knox_collect_conntrack_data.
-#   CONFIG_SEC_DEBUG=n drops the whole of drivers/samsung/debug/ (drivers/samsung/Makefile
-#   has obj-$(CONFIG_SEC_DEBUG) += debug/), so sec_bootstat.c goes with it even though
-#   CONFIG_SEC_BOOTSTAT stays =y; init/main.c still uses device_init_time_list and
-#   fs/pstore/ss_platform_log.c still calls sec_boot_stat_add. Every other symbol in those
-#   two directories is either static, or declared in a header whose config is a child of
-#   SEC_DEBUG, so its static-inline stub takes over.
+# The two PAN symbols, checked in the tree rather than assumed:
+#   - arch/arm64/Kconfig:1224 declares ARM64_SW_TTBR0_PAN as a plain bool: no default,
+#     no depends, no select, and no other Kconfig file in the tree selects it. Leaving
+#     the line out is all it takes.
+#   - Every piece of its code is inside #ifdef CONFIG_ARM64_SW_TTBR0_PAN and every one
+#     of those has a working #else: uaccess.h:179-186 gives uaccess_ttbr0_disable() and
+#     uaccess_ttbr0_enable() returning false, asm-uaccess.h:54-58 gives empty asm
+#     macros, kernel-pgtable.h gives RESERVED_TTBR0_SIZE 0, thread_info.h drops the
+#     ttbr0 field, mmu_context.h makes update_saved_ttbr0() a no-op.
+#   - arch/arm64/Kconfig:1251 declares ARM64_PAN with "default y". With it off,
+#     __uaccess_disable(alt) and __uaccess_enable(alt) in uaccess.h:202-215 compile
+#     their ALTERNATIVE to a plain nop, because both are gated on CONFIG_ARM64_PAN.
+#   - With both off the kernel is in the ordinary "no PAN" mainline configuration:
+#     user access is plain loads and stores, and system_uses_ttbr0_pan() is false.
+#   - arch/arm64/Kconfig:1397 declares RANDOMIZE_BASE with "select RELOCATABLE" and
+#     "select ARM64_MODULE_PLTS if MODULES". Turning it off takes those two with it, so
+#     out/.config is printed for both below - that is expected, not a fault.
 #
 # Guards. Each one prints ::error:: and exits 1, so the job can never hand back a
 # kernel that was not actually changed:
-#   - every symbol must be defined in the tree's Kconfig files before anything is edited
-#   - PART 0 must find the ARM64_SW_TTBR0_PAN block still a plain optional bool, must find
-#     nothing selecting it, and must find every TTBR0 helper, macro, field and asm
-#     reference inside the same #ifdef with its #else still in place
-#   - after the defconfig edit the seven must read "# CONFIG_... is not set"
+#   - PART 0 proves in the tree, before anything is edited, that the four symbols are
+#     where this workflow expects them and that turning the two PAN symbols off takes
+#     no symbol away with it
+#   - after the defconfig edit the three must read "# CONFIG_... is not set"
 #   - before the Kconfig patch, the exact prompt line must exist and the old default
 #     line must appear exactly twice (kernel + module)
 #   - after it, the STRICT_KERNEL_RWX block must hold "default n" and no
-#     ARCH_OPTIONAL_KERNEL_RWX, the STRICT_MODULE_RWX block must still hold the original
-#     prompt and default, and git must report exactly two changed lines in arch/Kconfig
-#   - before the init/main.c patch, its 4-line include block must appear exactly once, each
-#     of the two header includes exactly once, the two CONFIG_SEC_BOOTSTAT blocks and the
-#     single DEVICE_INIT_TIME_100MS use must still be there, and sec_bootstat.h must really
-#     define the three names; after it, the include must sit directly after the SEC_DEBUG
-#     #endif and git must report exactly one moved line in init/main.c
-#   - PART 4 must find the six declarations in include/net/ncm.h and
-#     include/linux/samsung/sec_bootstat.h, must find drivers/samsung/Makefile still
-#     gating debug/ on SEC_DEBUG, and must add exactly one line to that Makefile
-#   - after "make <defconfig>", out/.config must not contain any of the eight as "=y",
-#     and the final value of all eight is printed into the run log
+#     ARCH_OPTIONAL_KERNEL_RWX, the STRICT_MODULE_RWX block must still hold the
+#     original prompt and default, and git must report exactly two changed lines
+#   - PART 3 proves the four Samsung symbols are still =y in the defconfig and still
+#     defined in the tree, and that drivers/samsung/debug/ is still compiled
+#   - after "make <defconfig>", out/.config must not contain any of the four as "=y",
+#     and must still contain all four Samsung symbols as "=y"
 #   - the run log and out/.config are uploaded as an artifact when the job fails, so a
 #     compile error can be read in full instead of from a pasted excerpt
 #
-# Actions -> "Build A235F kernel (all eight off) + boot.img" -> Run workflow
-# Outputs: boot-custom-alloff.img, A235F-Ezzeldine-alloff.zip, Image, Image.gz-dtb,
+# Actions -> "Build A235F kernel (hardening off) + boot.img" -> Run workflow
+# Outputs: boot-custom-harden.img, A235F-Ezzeldine-harden.zip, Image, Image.gz-dtb,
 #          build.log, .config, stock-header.txt, new-header.txt
+#
+# Nothing here is named like the all-off image on purpose: boot-custom-harden.img and
+# artifact a235f-harden cannot be mistaken for boot-custom-alloff.img / a235f-alloff.
 
 on:
   workflow_dispatch:
@@ -161,25 +144,32 @@ jobs:
           fi
 
 
-          # ===== PART 0: the eighth symbol, checked in the tree before anything is edited =====
-          # CONFIG_ARM64_SW_TTBR0_PAN is the software form of PAN. Unlike SEC_DEBUG and
-          # KNOX_NCM it takes no symbol away with it: all of its code is inside
-          # #ifdef CONFIG_ARM64_SW_TTBR0_PAN and every one of those has a working #else.
-          # This block proves that here, so a tree that stopped matching fails in seconds
-          # instead of after a 20-minute build.
+          # ===== PART 0: the four, checked in the tree before anything is edited =====
+          # The all-off build failed after 20 minutes at the link when a symbol vanished.
+          # This build removes nothing, but it still depends on four assumptions about
+          # this tree: that each symbol is where the defconfig or the patch expects it,
+          # that the STRICT_KERNEL_RWX block still has the shape the patch rewrites, and
+          # that both PAN symbols still have a working #else. All four are checked here,
+          # so a tree that stopped matching fails in seconds with a named reason.
           if grep -rn --include='Kconfig*' --exclude-dir=.git --exclude-dir=Documentation \
                'select[[:space:]]\+ARM64_SW_TTBR0_PAN' . ; then
             echo "::error::something selects CONFIG_ARM64_SW_TTBR0_PAN - the defconfig line alone would not switch it off."
             exit 1
           fi
-          if [ "$(grep -cE '^[[:space:]]*config[[:space:]]+ARM64_SW_TTBR0_PAN$' arch/arm64/Kconfig)" != "1" ]; then
-            echo "::error::arch/arm64/Kconfig does not declare 'config ARM64_SW_TTBR0_PAN' exactly once - the tree is not what this workflow was written for."
-            exit 1
-          fi
-          python3 - <<'PAN_CHECK'
+          for SYM in ARM64_PAN RANDOMIZE_BASE; do
+            if grep -rn --include='Kconfig*' --exclude-dir=.git --exclude-dir=Documentation \
+                 "select[[:space:]]\+$SYM\$" . ; then
+              echo "::error::something selects CONFIG_$SYM - the defconfig line alone would not switch it off."
+              exit 1
+            fi
+            if [ "$(grep -cE "^[[:space:]]*config[[:space:]]+$SYM\$" arch/arm64/Kconfig)" != "1" ]; then
+              echo "::error::arch/arm64/Kconfig does not declare 'config $SYM' exactly once - the tree is not what this workflow was written for."
+              exit 1
+            fi
+          done
+          python3 - <<'HARDEN_CHECK'
           import pathlib, sys
 
-          SYM = "CONFIG_ARM64_SW_TTBR0_PAN"
           problems = []
 
 
@@ -195,13 +185,27 @@ jobs:
               return p.read_text().splitlines()
 
 
-          def guard_ranges(lines):
-              """Index ranges that sit inside an #if frame testing SYM (not its #else)."""
+          def kconfig_block(path, name):
+              """The body of one 'config NAME' block, stripped, or None."""
+              lines = read(path)
+              idx = [i for i, l in enumerate(lines) if l.strip() == "config " + name]
+              if len(idx) != 1:
+                  fail("%s declares 'config %s' %d times, expected 1" % (path, name, len(idx)))
+                  return None
+              i, body = idx[0] + 1, []
+              while i < len(lines) and (lines[i] == "" or lines[i][0] in " \t"):
+                  body.append(lines[i].strip())
+                  i += 1
+              return body
+
+
+          def guard_ranges(lines, sym):
+              """Index ranges inside an #if frame testing sym (not its #else)."""
               stack, ranges, start = [], [], None
               for i, line in enumerate(lines):
                   s = line.strip()
                   if s.startswith("#if"):
-                      stack.append(SYM in s)
+                      stack.append(sym in s)
                       if stack[-1]:
                           start = i
                   elif s.startswith("#else") or s.startswith("#elif"):
@@ -223,44 +227,57 @@ jobs:
               return any(a < i < b for a, b in ranges)
 
 
-          def check_refs(path, needles):
-              lines = read(path)
-              if not lines:
-                  return
-              ranges = guard_ranges(lines)
-              for i, line in enumerate(lines):
-                  if any(n in line for n in needles) and not inside(i, ranges):
-                      fail("%s:%d mentions a TTBR0-PAN symbol outside the #ifdef %s block: %s"
-                           % (path, i + 1, SYM, line.strip()))
-
-
-          # 1. arch/arm64/Kconfig: a plain optional bool, no default, no depends, no select
-          kc = read("arch/arm64/Kconfig")
-          idx = [i for i, l in enumerate(kc) if l.strip() == "config ARM64_SW_TTBR0_PAN"]
-          if len(idx) != 1:
-              fail("arch/arm64/Kconfig declares ARM64_SW_TTBR0_PAN %d times, expected 1" % len(idx))
-          else:
-              i, body = idx[0] + 1, []
-              while i < len(kc) and (kc[i] == "" or kc[i][0] in " \t"):
-                  body.append(kc[i].strip())
-                  i += 1
+          # 1. ARM64_SW_TTBR0_PAN: a plain optional bool, nothing else in the block
+          body = kconfig_block("arch/arm64/Kconfig", "ARM64_SW_TTBR0_PAN")
+          if body is not None:
               for kw in ("default", "select", "depends"):
                   if any(l.startswith(kw) for l in body):
                       fail("the ARM64_SW_TTBR0_PAN block in arch/arm64/Kconfig grew a '%s' line - it is no longer a plain optional bool" % kw)
               if not any(l.startswith("bool ") for l in body):
                   fail("the ARM64_SW_TTBR0_PAN block in arch/arm64/Kconfig lost its bool prompt line")
 
-          # 2. arch/arm64/include/asm/uaccess.h: the C helpers and their no-op #else
+          # 2. ARM64_PAN: a bool that defaults to y
+          body = kconfig_block("arch/arm64/Kconfig", "ARM64_PAN")
+          if body is not None:
+              if not any(l.startswith("bool ") for l in body):
+                  fail("the ARM64_PAN block in arch/arm64/Kconfig lost its bool prompt line")
+              if "default y" not in body:
+                  fail("the ARM64_PAN block in arch/arm64/Kconfig no longer says 'default y' - a missing defconfig line would no longer mean off")
+
+          # 3. RANDOMIZE_BASE: and the two symbols it drags with it
+          body = kconfig_block("arch/arm64/Kconfig", "RANDOMIZE_BASE")
+          if body is not None:
+              if not any(l.startswith("bool ") for l in body):
+                  fail("the RANDOMIZE_BASE block in arch/arm64/Kconfig lost its bool prompt line")
+              for need in ("select RELOCATABLE", "select ARM64_MODULE_PLTS if MODULES"):
+                  if need not in body:
+                      fail("the RANDOMIZE_BASE block in arch/arm64/Kconfig no longer carries '%s' - what else turns off with it has changed" % need)
+
+          # 4. arch/Kconfig: the STRICT_KERNEL_RWX block the patch rewrites
+          PROMPT = 'bool "Make kernel text and rodata read-only" if ARCH_OPTIONAL_KERNEL_RWX'
+          DEFAULT = "default !ARCH_OPTIONAL_KERNEL_RWX || ARCH_OPTIONAL_KERNEL_RWX_DEFAULT"
+          body = kconfig_block("arch/Kconfig", "STRICT_KERNEL_RWX")
+          if body is not None:
+              if PROMPT not in body:
+                  fail("the STRICT_KERNEL_RWX prompt line in arch/Kconfig is not the expected one - the patch would refuse to run")
+              if DEFAULT not in body:
+                  fail("the STRICT_KERNEL_RWX default line in arch/Kconfig is not the expected one - the patch would refuse to run")
+          ak = read("arch/Kconfig")
+          if ak and sum(1 for l in ak if l.strip() == DEFAULT) != 2:
+              fail("arch/Kconfig no longer carries the STRICT_*_RWX default line exactly twice - the module block check would refuse to run")
+
+          # 5. uaccess.h: the TTBR0 helpers, their no-op #else, and the PAN fallback
           ua_path = "arch/arm64/include/asm/uaccess.h"
           ua = read(ua_path)
           if ua:
-              if not guard_ranges(ua):
-                  fail("%s has no #ifdef %s block" % (ua_path, SYM))
+              ua_text = "\n".join(ua)
+              ranges = guard_ranges(ua, "CONFIG_ARM64_SW_TTBR0_PAN")
+              if not ranges:
+                  fail("%s has no #ifdef CONFIG_ARM64_SW_TTBR0_PAN block" % ua_path)
               for i, l in enumerate(ua):
                   if "__uaccess_ttbr0_disable" in l or "__uaccess_ttbr0_enable" in l:
-                      if not inside(i, guard_ranges(ua)):
+                      if not inside(i, ranges):
                           fail("%s:%d defines or calls a TTBR0 helper outside the guard" % (ua_path, i + 1))
-              ua_text = "\n".join(ua)
               for fn in ("uaccess_ttbr0_disable", "uaccess_ttbr0_enable"):
                   want = "static inline bool %s(void)\n{\n\treturn false;\n}" % fn
                   if want not in ua_text:
@@ -268,60 +285,44 @@ jobs:
               for macro in ("__uaccess_disable(alt)", "__uaccess_enable(alt)"):
                   if macro not in ua_text:
                       fail("%s lost the %s macro" % (ua_path, macro))
+              if ua_text.count("CONFIG_ARM64_PAN") < 2:
+                  fail("%s no longer gates its ALTERNATIVE user-access macros on CONFIG_ARM64_PAN" % ua_path)
 
-          # 3. arch/arm64/include/asm/asm-uaccess.h: macros with an empty #else
+          # 6. asm-uaccess.h: the asm macros and their empty #else
           au_path = "arch/arm64/include/asm/asm-uaccess.h"
           au = read(au_path)
           if au:
               au_text = "\n".join(au)
-              if not guard_ranges(au):
-                  fail("%s has no #ifdef %s block" % (au_path, SYM))
+              if not guard_ranges(au, "CONFIG_ARM64_SW_TTBR0_PAN"):
+                  fail("%s has no #ifdef CONFIG_ARM64_SW_TTBR0_PAN block" % au_path)
               for macro in ("uaccess_ttbr0_disable", "uaccess_ttbr0_enable"):
                   if (".macro\t%s" % macro) not in au_text and (".macro %s" % macro) not in au_text:
                       fail("%s no longer defines the %s macro in its #else branch - asm callers would fail to assemble"
                            % (au_path, macro))
-              check_refs(au_path, ("__uaccess_ttbr0_disable", "__uaccess_ttbr0_enable", "RESERVED_TTBR0_SIZE"))
 
-          # 4. the asm side and the fields that come and go with the config
-          check_refs("arch/arm64/kernel/entry.S",
-                     ("__uaccess_ttbr0_disable", "__uaccess_ttbr0_enable", "PSR_PAN_BIT", "TSK_TI_TTBR0"))
-          check_refs("arch/arm64/mm/proc.S", ("RESERVED_TTBR0_SIZE",))
-          check_refs("arch/arm64/kernel/asm-offsets.c", ("TSK_TI_TTBR0",))
-
-          # entry.S also uses RESERVED_TTBR0_SIZE unguarded in tramp_map_kernel, which is fine
-          # only because kernel-pgtable.h defines it as 0 when the config is off. Check that.
-          kp = read("arch/arm64/include/asm/kernel-pgtable.h")
-          if kp:
-              kp_text = "\n".join(kp)
-              if "#define RESERVED_TTBR0_SIZE\t(0)" not in kp_text:
-                  fail("arch/arm64/include/asm/kernel-pgtable.h no longer defines RESERVED_TTBR0_SIZE as 0 outside the config")
-
-          # thread_info.h: the ttbr0 field and the mmu_context helper must both have an #else
+          # 7. the field, the helper and the reserved area that come and go with it
           for path, needle in (("arch/arm64/include/asm/thread_info.h", "ttbr0"),
                                ("arch/arm64/include/asm/mmu_context.h", "update_saved_ttbr0")):
               lines = read(path)
-              if lines and needle in "\n".join(lines) and not guard_ranges(lines):
-                  fail("%s mentions %s but has no #ifdef %s block" % (path, needle, SYM))
+              if lines and needle in "\n".join(lines) and not guard_ranges(lines, "CONFIG_ARM64_SW_TTBR0_PAN"):
+                  fail("%s mentions %s but has no #ifdef CONFIG_ARM64_SW_TTBR0_PAN block" % (path, needle))
 
-          # vmlinux.lds.S: reserved_ttbr0 only inside the guard
-          vld = read("arch/arm64/kernel/vmlinux.lds.S")
-          if vld:
-              for i, l in enumerate(vld):
-                  if "reserved_ttbr0" in l and not inside(i, guard_ranges(vld)):
-                      fail("arch/arm64/kernel/vmlinux.lds.S:%d emits reserved_ttbr0 outside the guard" % (i + 1))
+          kp = read("arch/arm64/include/asm/kernel-pgtable.h")
+          if kp:
+              if "#define RESERVED_TTBR0_SIZE\t(0)" not in "\n".join(kp):
+                  fail("arch/arm64/include/asm/kernel-pgtable.h no longer defines RESERVED_TTBR0_SIZE as 0 outside the config")
 
           if problems:
               for p in problems:
                   print("::error::" + p)
               sys.exit(1)
 
-          print("PART 0 ok: %s is a plain optional bool, nothing selects it, and every TTBR0" % SYM)
-          print("           helper, macro, struct field and asm reference sits inside its guard")
-          print("           with a working #else. With ARM64_PAN also off the tree is in the")
-          print("           ordinary no-PAN configuration: __uaccess_disable/enable are no-ops.")
-          PAN_CHECK
+          print("PART 0 ok: the four are where this build expects them, the STRICT_KERNEL_RWX")
+          print("           block still has the shape the patch rewrites, and both PAN symbols")
+          print("           still have a working #else for every helper, field and asm macro.")
+          HARDEN_CHECK
 
-          # ===== PART 1: the seven that the defconfig can switch off =====
+          # ===== PART 1: the three the defconfig can switch off =====
           # Guard 1: the symbol must really exist in this tree's Kconfig files.
           # Guard 2: it must read "is not set" in the defconfig after the edit.
           # Guard 3 (in the Build step): out/.config must not say "=y".
@@ -346,20 +347,11 @@ jobs:
             echo "defconfig now says: $(grep -E "^# $SYM is not set$" $D)"
           done <<'OFFLIST'
           CONFIG_RANDOMIZE_BASE|KASLR
-          CONFIG_SEC_DEBUG|Samsung debug / ramdump core
-          CONFIG_SEC_PARAM|Samsung param partition
-          CONFIG_SEC_SYSUP|Samsung system update
-          CONFIG_KNOX_NCM|Samsung Network Context Module
           CONFIG_ARM64_PAN|Privileged Access Never
           CONFIG_ARM64_SW_TTBR0_PAN|Privileged Access Never, TTBR0_EL1 switching
           OFFLIST
 
-          # ===== PART 2: the eighth, which only arch/Kconfig can switch off =====
-          # Its prompt is hidden behind ARCH_OPTIONAL_KERNEL_RWX and its default
-          # evaluates to y on arm64, so the defconfig line is ignored. Patch that one
-          # block: unhide the prompt, flip the default. Nothing else in arch/Kconfig
-          # may change - the STRICT_MODULE_RWX block carries the identical default
-          # line and must stay exactly as it is.
+          # ===== PART 2: the fourth, which only arch/Kconfig can switch off =====
           python3 - <<'KCONFIG_PATCH'
           import pathlib, sys
 
@@ -458,114 +450,6 @@ jobs:
             exit 1
           fi
 
-          # ===== PART 3: init/main.c, which SEC_DEBUG used to keep compiling =====
-          # Turning SEC_DEBUG off stopped the build with:
-          #   init/main.c:923: error: use of undeclared identifier 'DEVICE_INIT_TIME_100MS'
-          #   init/main.c:926: error: invalid application of 'sizeof' to an incomplete
-          #                          type 'struct device_init_time_entry'
-          #   init/main.c:936: error: use of undeclared identifier 'device_init_time_list'
-          #
-          # The block at init/main.c:907 that times initcalls is guarded by
-          # CONFIG_SEC_BOOTSTAT, which stays =y in this build. The three names it uses are
-          # defined in include/linux/samsung/sec_bootstat.h, also under CONFIG_SEC_BOOTSTAT.
-          # The include of that header, however, sat inside init/main.c's
-          # IS_ENABLED(CONFIG_SEC_DEBUG) block, so SEC_DEBUG=n dropped the definitions and
-          # kept the code that uses them. Samsung never hit it because their defconfig has
-          # always shipped SEC_DEBUG=y.
-          #
-          # Fix: include sec_bootstat.h outside the SEC_DEBUG block, exactly as
-          # fs/pstore/ss_platform_log.c does. The header's whole body is inside
-          # #ifdef CONFIG_SEC_BOOTSTAT with static-inline stubs in the #else, so including it
-          # unconditionally is safe for every config, and nothing about the block itself
-          # changes - it compiles as it always did when SEC_DEBUG was on.
-          python3 - <<'BOOTSTAT_INCLUDE'
-          import pathlib, sys
-
-          PATH = "init/main.c"
-          HEADER = "include/linux/samsung/sec_bootstat.h"
-          DBG = "#include <linux/sec_debug.h>"
-          BST = "#include <linux/sec_bootstat.h>"
-          OLD = ["#if IS_ENABLED(CONFIG_SEC_DEBUG)", DBG, BST, "#endif"]
-          NEW = ["#if IS_ENABLED(CONFIG_SEC_DEBUG)", DBG, "#endif", BST]
-
-
-          def fail(msg):
-              print("::error::" + msg)
-              sys.exit(1)
-
-
-          path = pathlib.Path(PATH)
-          if not path.exists():
-              fail("%s is missing - the tree is not what this patch was written for." % PATH)
-          text = path.read_text()
-          trailing_newline = text.endswith("\n")
-          lines = text.splitlines()
-
-          if lines.count(DBG) != 1 or lines.count(BST) != 1:
-              fail("%s must include sec_debug.h and sec_bootstat.h exactly once each (found %d and %d) - refusing to patch blind."
-                   % (PATH, lines.count(DBG), lines.count(BST)))
-
-          hits = [i for i in range(len(lines) - len(OLD) + 1) if lines[i:i + len(OLD)] == OLD]
-          if len(hits) != 1:
-              fail("the expected 4-line include block was found %d times in %s - refusing to patch blind."
-                   % (len(hits), PATH))
-          at = hits[0]
-
-          # the code this restores must still be there and still guarded by SEC_BOOTSTAT
-          if lines.count("#ifdef CONFIG_SEC_BOOTSTAT") != 2:
-              fail("%s no longer has exactly two '#ifdef CONFIG_SEC_BOOTSTAT' blocks - the code moved." % PATH)
-          if sum(l.count("DEVICE_INIT_TIME_100MS") for l in lines) != 1:
-              fail("%s no longer uses DEVICE_INIT_TIME_100MS exactly once - the code moved." % PATH)
-
-          hdr = pathlib.Path(HEADER)
-          if not hdr.exists():
-              fail("%s is missing - the definitions this patch relies on are not there." % HEADER)
-          htext = hdr.read_text()
-          for need in ("#ifdef CONFIG_SEC_BOOTSTAT", "DEVICE_INIT_TIME_100MS",
-                       "struct device_init_time_entry",
-                       "extern struct list_head device_init_time_list"):
-              if need not in htext:
-                  fail("%s does not contain '%s' - the header is not what this patch expects."
-                       % (HEADER, need))
-
-          print("=== %s, include block before (line %d) ===" % (PATH, at + 1))
-          for l in lines[at:at + len(OLD)]:
-              print(l)
-
-          new = lines[:at] + NEW + lines[at + len(OLD):]
-          moved = sum(1 for a, b in zip(lines, new) if a != b)
-          if moved != 2:
-              fail("the patch touched %d lines in %s, expected exactly 2 (one line moved) - aborting."
-                   % (moved, PATH))
-
-          if new[at:at + len(NEW)] != NEW:
-              fail("the include block in %s did not come out as expected." % PATH)
-          if BST in new[at:at + len(NEW) - 1]:
-              fail("sec_bootstat.h is still inside the CONFIG_SEC_DEBUG block in %s." % PATH)
-          if new[new.index(BST) - 1] != "#endif":
-              fail("the sec_bootstat.h include in %s does not directly follow the SEC_DEBUG #endif." % PATH)
-          if sum(1 for l in new if l == BST) != 1:
-              fail("%s ended up with more than one sec_bootstat.h include." % PATH)
-
-          path.write_text("\n".join(new) + ("\n" if trailing_newline else ""))
-          print("=== %s, include block after ===" % PATH)
-          for l in new[at:at + len(NEW)]:
-              print(l)
-          print("=== the code this makes compilable again (all under CONFIG_SEC_BOOTSTAT) ===")
-          for i, l in enumerate(new):
-              if ("CONFIG_SEC_BOOTSTAT" in l or "DEVICE_INIT_TIME_100MS" in l
-                      or "device_init_time_list" in l or "device_init_time_entry" in l):
-                  print("%6d: %s" % (i + 1, l))
-          BOOTSTAT_INCLUDE
-
-          # Guard: git must see exactly one line moved in init/main.c, no more.
-          DIFF=$(git diff --numstat -- init/main.c)
-          echo "git numstat for init/main.c: ${DIFF}"
-          if [ "$(echo "$DIFF" | awk '{print $1" "$2}')" != "1 1" ]; then
-            echo "::error::init/main.c diff is not exactly one moved line (got: ${DIFF}) - refusing to build."
-            exit 1
-          fi
-
           # With the prompt now visible, the defconfig line is authoritative again.
           # Keep it there as well, belt and braces.
           sed -i 's|^CONFIG_STRICT_KERNEL_RWX=y|# CONFIG_STRICT_KERNEL_RWX is not set|' $D
@@ -575,177 +459,78 @@ jobs:
           echo "defconfig now says: $(grep -E '^# CONFIG_STRICT_KERNEL_RWX is not set$' $D)"
 
 
-          # ===== PART 4: the six symbols the two configs take away =====
-          # Closing SEC_DEBUG and KNOX_NCM deletes code that always-built files still call,
-          # so the link used to stop with "undefined symbol". The six, and where each is
-          # referenced from:
-          #   net/core/sock.c, net/ipv4/udp.c, net/netfilter/nf_conntrack_core.c
-          #       check_ncm_flag, check_intermediate_flag, get_intermediate_timeout,
-          #       knox_collect_conntrack_data            <- net/ncm/ncm.c   (CONFIG_KNOX_NCM)
-          #   init/main.c, fs/pstore/ss_platform_log.c
-          #       device_init_time_list, sec_boot_stat_add
-          #                                              <- drivers/samsung/debug/sec_bootstat.c
-          #                                                 (CONFIG_SEC_DEBUG, see the Makefile
-          #                                                  line this step checks below)
-          # sec_stubs.c supplies exactly those six: the signature each header declares, and the
-          # value each call site needs for "feature off" to look like the feature was never
-          # turned on. Both blocks compile out when the real config is on, so the file is an
-          # empty object in any other build.
-          python3 - <<'SEC_STUBS'
+
+          # ===== PART 3: the four Samsung symbols, proven untouched =====
+          # The whole point of this build is that SEC_DEBUG, SEC_PARAM, SEC_SYSUP and
+          # KNOX_NCM stay at their defconfig values, so drivers/samsung/debug/ and
+          # net/ncm/ are still compiled and the six symbols the all-off build had to stub
+          # are supplied by their real files. Nothing above edits them. These checks make
+          # a stale edit copied in from the all-off workflow fail here, in seconds,
+          # instead of at the link after 20 minutes.
+          python3 - <<'SAMSUNG_CHECK'
           import pathlib, re, sys
 
-          NCM_HDR = "include/net/ncm.h"
-          BOOT_HDR = "include/linux/samsung/sec_bootstat.h"
-          SAM_MAKEFILE = "drivers/samsung/Makefile"
-          STUB = "drivers/samsung/sec_stubs.c"
-          STUB_OBJ = "sec_stubs.o"
+          WANT = ["CONFIG_SEC_DEBUG", "CONFIG_SEC_PARAM", "CONFIG_SEC_SYSUP", "CONFIG_KNOX_NCM"]
+          DEFCONFIG = "arch/arm64/configs/vendor/a23_eur_open_defconfig"
+          problems = []
 
 
           def fail(msg):
-              print("::error::" + msg)
+              problems.append(msg)
+
+
+          # every symbol must be =y in the defconfig we are about to build
+          dc = pathlib.Path(DEFCONFIG).read_text().splitlines()
+          for sym in WANT:
+              if sym + "=y" not in dc:
+                  fail("%s is not '=y' in %s - this build must leave the Samsung symbols alone" % (sym, DEFCONFIG))
+
+          # every symbol must still be declared in this tree, and nothing may switch it off
+          names = [s[len("CONFIG_"):] for s in WANT]
+          found = {}
+          for p in pathlib.Path(".").rglob("Kconfig*"):
+              if ".git" in p.parts or "Documentation" in p.parts or "out" in p.parts:
+                  continue
+              try:
+                  text = p.read_text(errors="ignore")
+              except OSError:
+                  continue
+              for m in re.finditer(r"^[ \t]*(?:menu)?config[ \t]+(\S+)[ \t]*$", text, re.M):
+                  if m.group(1) in names:
+                      found.setdefault(m.group(1), []).append(str(p))
+          for name in names:
+              if name not in found:
+                  fail("CONFIG_%s is not declared anywhere in this tree's Kconfig files" % name)
+
+          # the directory that would disappear with SEC_DEBUG must still be compiled
+          mk = pathlib.Path("drivers/samsung/debug/Makefile")
+          if not mk.exists():
+              fail("drivers/samsung/debug/Makefile is missing - the Samsung debug core is not in this tree")
+          else:
+              mtext = mk.read_text()
+              if not re.search(r"^obj-\$\(CONFIG_SEC_DEBUG\)\s*\+=\s*sec_debug\.o", mtext, re.M):
+                  fail("drivers/samsung/debug/Makefile no longer builds sec_debug.o under CONFIG_SEC_DEBUG")
+          if not pathlib.Path("net/ncm/ncm.c").exists():
+              fail("net/ncm/ncm.c is missing - CONFIG_KNOX_NCM has nothing to build")
+
+          if problems:
+              for p in problems:
+                  print("::error::" + p)
               sys.exit(1)
 
+          for name in names:
+              print("still =y, still declared: CONFIG_%s  (%s)" % (name, ", ".join(found[name][:3])))
+          print("PART 3 ok: the four Samsung symbols are untouched, and both directories they")
+          print("           gate are still in the build, so no stub file is needed.")
+          SAMSUNG_CHECK
 
-          def read(path):
-              p = pathlib.Path(path)
-              if not p.exists():
-                  fail("%s is missing - the tree is not what this stub file was written for." % path)
-              return p.read_text()
-
-
-          # --- the declarations the stubs must match, checked in the real headers ---
-          ncm = read(NCM_HDR)
-          for decl in ("extern unsigned int check_ncm_flag(void);",
-                       "extern void knox_collect_conntrack_data(struct nf_conn *ct, int startStop, int where);",
-                       "extern unsigned int check_intermediate_flag(void);",
-                       "extern unsigned int get_intermediate_timeout(void);"):
-              if decl not in ncm:
-                  fail("%s no longer declares '%s' - refusing to write a stub with a guessed signature."
-                       % (NCM_HDR, decl))
-
-          boot = read(BOOT_HDR)
-          for decl in ("#ifdef CONFIG_SEC_BOOTSTAT",
-                       "extern struct list_head device_init_time_list;",
-                       "extern void sec_boot_stat_add(const char * c);"):
-              if decl not in boot:
-                  fail("%s no longer contains '%s' - refusing to write a stub with a guessed signature."
-                       % (BOOT_HDR, decl))
-
-          # --- the Makefile must still be the reason debug/ disappears with SEC_DEBUG ---
-          mk = read(SAM_MAKEFILE)
-          if not re.search(r"^obj-\$\(CONFIG_SEC_DEBUG\)\s*\+=\s*debug/\s*$", mk, re.M):
-              fail("%s no longer gates debug/ on CONFIG_SEC_DEBUG - the reason sec_bootstat.c "
-                   "disappears has changed, so this stub file needs a second look." % SAM_MAKEFILE)
-
-          BODY = r'''// SPDX-License-Identifier: GPL-2.0
-          /*
-           * Placeholders for the six symbols that vanish when the Samsung debug core and the
-           * Knox network context module are switched off. Written by the all-off build
-           * workflow; it is an empty object whenever CONFIG_SEC_DEBUG and CONFIG_KNOX_NCM
-           * are both =y (KNOX_NCM is a tristate; this tree ships it =y and the workflow
-           * switches it to n).
-           *
-           * CONFIG_KNOX_NCM=n drops net/ncm/ncm.c, but net/core/sock.c, net/ipv4/udp.c and
-           * net/netfilter/nf_conntrack_core.c are always built and still call into it.
-           * CONFIG_SEC_DEBUG=n drops the whole of drivers/samsung/debug/ (drivers/samsung/
-           * Makefile has obj-$(CONFIG_SEC_DEBUG) += debug/), so sec_bootstat.c goes with it
-           * even though CONFIG_SEC_BOOTSTAT stays =y; init/main.c still uses
-           * device_init_time_list and fs/pstore/ss_platform_log.c still calls
-           * sec_boot_stat_add.
-           *
-           * Each value is what the real code returns before userspace turns the feature on,
-           * so every call site that was skipped before is skipped now.
-           */
-
-          #include <linux/kernel.h>
-          #include <linux/list.h>
-
-          #if !IS_ENABLED(CONFIG_KNOX_NCM)
-          #include <net/ncm.h>
-
-          /* isNCMEnabled is ATOMIC_INIT(0); every caller is "if (check_ncm_flag())". */
-          unsigned int check_ncm_flag(void)
-          {
-          	return 0;
-          }
-
-          /* isIntermediateFlowEnabled is 0; called only inside a check_ncm_flag() branch. */
-          unsigned int check_intermediate_flag(void)
-          {
-          	return 0;
-          }
-
-          /* intermediate_flow_timeout is 0 until userspace sets it. */
-          unsigned int get_intermediate_timeout(void)
-          {
-          	return 0;
-          }
-
-          /* Nothing is collected and nothing reads the result. */
-          void knox_collect_conntrack_data(struct nf_conn *ct, int startStop, int where)
-          {
-          }
-          #endif /* !CONFIG_KNOX_NCM */
-
-          #if IS_ENABLED(CONFIG_SEC_BOOTSTAT) && !IS_ENABLED(CONFIG_SEC_DEBUG)
-          #include <linux/samsung/sec_bootstat.h>
-
-          /* init/main.c lists its initcall timings here; /proc/bootstat is what reads them,
-           * and it lives in the directory this build no longer compiles. */
-          LIST_HEAD(device_init_time_list);
-
-          /* fs/pstore/ss_platform_log.c records into the same dead list. */
-          void sec_boot_stat_add(const char *c)
-          {
-          }
-          #endif /* CONFIG_SEC_BOOTSTAT && !CONFIG_SEC_DEBUG */
-          '''
-
-          pathlib.Path(STUB).write_text(BODY)
-
-          # One clean insertion, right after the line that gates debug/ on SEC_DEBUG, so the
-          # Makefile diff is exactly one added line whatever its last line looks like.
-          if STUB_OBJ not in mk:
-              trailing = mk.endswith("\n")
-              lines = mk.splitlines()
-              at = [i for i, l in enumerate(lines)
-                    if re.match(r"^obj-\$\(CONFIG_SEC_DEBUG\)\s*\+=\s*debug/\s*$", l)]
-              lines.insert(at[0] + 1, "obj-y\t\t\t\t\t+= %s" % STUB_OBJ)
-              pathlib.Path(SAM_MAKEFILE).write_text(
-                  "\n".join(lines) + ("\n" if trailing else ""))
-
-          mk_after = read(SAM_MAKEFILE)
-          if mk_after.count(STUB_OBJ) != 1:
-              fail("%s ended up with %d references to %s, expected 1 - aborting."
-                   % (SAM_MAKEFILE, mk_after.count(STUB_OBJ), STUB_OBJ))
-          if not re.search(r"^obj-y\s*\+=\s*sec_stubs\.o\s*$", mk_after, re.M):
-              fail("%s does not build %s - the stubs would never be compiled in." % (SAM_MAKEFILE, STUB_OBJ))
-
-          print("=== %s (%d lines) ===" % (STUB, BODY.count("\n")))
-          print(BODY)
-          print("=== %s, tail ===" % SAM_MAKEFILE)
-          for line in mk_after.splitlines()[-6:]:
-              print(line)
-          SEC_STUBS
-
-          # Guard: one added line in drivers/samsung/Makefile, the stub file present, nothing else.
-          if [ ! -s drivers/samsung/sec_stubs.c ]; then
-            echo "::error::drivers/samsung/sec_stubs.c was not written."
-            exit 1
-          fi
-          for SYM in check_ncm_flag check_intermediate_flag get_intermediate_timeout \
-                     knox_collect_conntrack_data device_init_time_list sec_boot_stat_add; do
-            if ! grep -q "$SYM" drivers/samsung/sec_stubs.c; then
-              echo "::error::sec_stubs.c does not define $SYM - the link would still fail."
+          for SYM in CONFIG_SEC_DEBUG CONFIG_SEC_PARAM CONFIG_SEC_SYSUP CONFIG_KNOX_NCM; do
+            if ! grep -qxE "$SYM=y" $D; then
+              echo "::error::$SYM is not =y in $D - this build must leave the Samsung symbols alone."
               exit 1
             fi
           done
-          DIFF=$(git diff --numstat -- drivers/samsung/Makefile)
-          echo "git numstat for drivers/samsung/Makefile: ${DIFF}"
-          if [ "$(echo "$DIFF" | awk '{print $1" "$2}')" != "1 0" ]; then
-            echo "::error::drivers/samsung/Makefile diff is not exactly one added line (got: ${DIFF}) - refusing to build."
-            exit 1
-          fi
+
           printf '#!/usr/bin/env python3\nimport os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n' > scripts/gcc-wrapper.py
           chmod +x scripts/gcc-wrapper.py
 
@@ -753,10 +538,13 @@ jobs:
           touch .scmversion
 
           echo "=== final defconfig checks ==="
-          grep -E 'CONFIG_(LOCALVERSION|SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|BUILD_ARM64_APPENDED_DTB_IMAGE|RANDOMIZE_BASE|SEC_DEBUG|SEC_PARAM|SEC_SYSUP|KNOX_NCM|STRICT_KERNEL_RWX|ARM64_PAN|ARM64_SW_TTBR0_PAN)' $D || true
+          grep -E 'CONFIG_(LOCALVERSION|SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|BUILD_ARM64_APPENDED_DTB_IMAGE|RANDOMIZE_BASE|STRICT_KERNEL_RWX|ARM64_PAN|ARM64_SW_TTBR0_PAN|SEC_DEBUG|SEC_PARAM|SEC_SYSUP|KNOX_NCM)' $D || true
+
+          echo "=== files this step changed (must be the defconfig and arch/Kconfig only) ==="
+          git status --porcelain
 
           git add -A
-          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config: all eight suspects off" || true
+          git -c user.email=ci@build.local -c user.name=ci commit -q -m "kernel config: hardening four off, Samsung four untouched" || true
 
       - name: Build
         run: |
@@ -773,9 +561,9 @@ jobs:
           echo "=== effective .config (the bits that matter) ==="
           grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS|BUILD_ARM64_APPENDED_DTB_IMAGE)' out/.config || true
 
-          # ===== proof that the change took effect =====
-          # Prints the final value of all eight from the generated .config and stops
-          # the job if any of them is still enabled.
+          # ===== proof that the change took effect, and that the Samsung four did not =====
+          # Prints the final value of all eight from the generated .config. The four
+          # hardening symbols must be off; the four Samsung symbols must still be =y.
           FAIL=0
           while IFS='|' read -r SYM WHY; do
             [ -n "$SYM" ] || continue
@@ -789,24 +577,34 @@ jobs:
             fi
           done <<'OFFLIST'
           CONFIG_RANDOMIZE_BASE|KASLR
-          CONFIG_SEC_DEBUG|Samsung debug / ramdump core
-          CONFIG_SEC_PARAM|Samsung param partition
-          CONFIG_SEC_SYSUP|Samsung system update
-          CONFIG_KNOX_NCM|Samsung Network Context Module
           CONFIG_STRICT_KERNEL_RWX|kernel rodata made read-only
           CONFIG_ARM64_PAN|Privileged Access Never
           CONFIG_ARM64_SW_TTBR0_PAN|Privileged Access Never, TTBR0_EL1 switching
           OFFLIST
           if [ "$FAIL" -ne 0 ]; then
-            echo "::error::At least one symbol is still enabled in out/.config - refusing to build an image that does not contain the change."
+            echo "::error::At least one of the four is still enabled in out/.config - refusing to build an image that does not contain the change."
             exit 1
           fi
-          echo "=== all eight are off in out/.config ==="
+          echo "=== the four hardening symbols are off in out/.config ==="
+
+          echo "=== the four Samsung symbols must still be =y ==="
+          for SYM in CONFIG_SEC_DEBUG CONFIG_SEC_PARAM CONFIG_SEC_SYSUP CONFIG_KNOX_NCM; do
+            if grep -qxE "$SYM=y" out/.config; then
+              echo "$SYM=y   <-- left alone, as intended"
+            else
+              echo "::error::$SYM is not =y in out/.config - a stale edit crept back in and this image is not the step-back build."
+              FAIL=1
+            fi
+          done
+          if [ "$FAIL" -ne 0 ]; then
+            exit 1
+          fi
+          echo "=== the symbols RANDOMIZE_BASE takes with it (expected, not a fault) ==="
+          grep -E '^(CONFIG_RELOCATABLE|CONFIG_ARM64_MODULE_PLTS)=' out/.config || echo "RELOCATABLE / ARM64_MODULE_PLTS: not set"
           echo "=== PAN state in out/.config ==="
           grep -E 'CONFIG_ARM64_(PAN|SW_TTBR0_PAN|UAO)' out/.config || true
-          # informational: the initcall-timing block PART 3 fixed is compiled only when
-          # this is =y, and SEC_DEBUG is now off, which is the combination that used to fail
-          grep -E '^(CONFIG_SEC_BOOTSTAT=y|# CONFIG_SEC_BOOTSTAT is not set)' out/.config || echo 'CONFIG_SEC_BOOTSTAT: not present in .config'
+          # informational: the SEC_DEBUG family must still be there, because SEC_DEBUG is
+          grep -E '^(CONFIG_SEC_LOG_BUF|CONFIG_SEC_BOOTSTAT|CONFIG_SEC_DEBUG_SCHED_LOG)=' out/.config || true
 
           make -j$(nproc) $COMMON 2>&1 | tee build.log
           echo "=== kernel release string ==="
@@ -854,13 +652,13 @@ jobs:
           ls -l work/kernel out/arch/arm64/boot/Image.gz-dtb
 
           ( cd work
-            $MB repack ../stock-boot.img ../boot-custom-alloff.img
+            $MB repack ../stock-boot.img ../boot-custom-harden.img
           )
-          ls -l boot-custom-alloff.img
+          ls -l boot-custom-harden.img
 
           # --- verify by unpacking the result again ---
           ( cd verify
-            $MB unpack -h ../boot-custom-alloff.img
+            $MB unpack -h ../boot-custom-harden.img
             echo "=== repacked components ==="; ls -l
             echo "=== repacked header ==="; cat header 2>/dev/null || true
           )
@@ -904,20 +702,20 @@ jobs:
           set -e
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
           cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
-          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine all-off|' ak3/anykernel.sh
+          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine harden|' ak3/anykernel.sh
           sed -i 's|^do.devicecheck=1|do.devicecheck=0|' ak3/anykernel.sh
           sed -i 's|^do.systemless=1|do.systemless=0|' ak3/anykernel.sh
           sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' ak3/anykernel.sh
           sed -i 's|^IS_SLOT_DEVICE=1;|IS_SLOT_DEVICE=0;|' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../A235F-Ezzeldine-alloff.zip . -x '*.git*' && cd ..
+          cd ak3 && zip -r9 ../A235F-Ezzeldine-harden.zip . -x '*.git*' && cd ..
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: a235f-alloff
+          name: a235f-harden
           path: |
-            boot-custom-alloff.img
-            A235F-Ezzeldine-alloff.zip
+            boot-custom-harden.img
+            A235F-Ezzeldine-harden.zip
             out/arch/arm64/boot/Image
             out/arch/arm64/boot/Image.gz-dtb
             build.log
@@ -930,7 +728,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: a235f-alloff-failure-logs
+          name: a235f-harden-failure-logs
           path: |
             build.log
             out/.config
