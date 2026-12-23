@@ -661,8 +661,23 @@ jobs:
           # decompressed. Reproduce exactly that input. kptools detects the appended DTB
           # itself ("Detected DTB appended to kernel"), appends the kpimg payload and
           # restores image_size over it, so the DTB handling stays kptools' own.
-          gzip -dc out/arch/arm64/boot/Image.gz-dtb > kernel-unpatched
-          echo "kernel-unpatched : $(stat -c%s kernel-unpatched) bytes"
+          # Image.gz-dtb is gzip(Image) with the DTB appended after the stream, so a plain
+          # "gzip -dc" warns "trailing garbage ignored" and exits 2, which killed this step
+          # on the first attempt. Split the two explicitly instead: the stream decompresses
+          # to the Image, and the trailing bytes are the appended DTB, which is put back
+          # after the patched image below.
+          python3 - <<'SPLIT_IMAGE'
+          import zlib
+
+          data = open("out/arch/arm64/boot/Image.gz-dtb", "rb").read()
+          d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          img = d.decompress(data)
+          rest = d.unused_data
+          open("kernel-unpatched", "wb").write(img)
+          open("kernel-trailing", "wb").write(rest)
+          print("decompressed Image  : %d bytes" % len(img))
+          print("trailing bytes (DTB): %d bytes, starts %s" % (len(rest), rest[:4].hex()))
+          SPLIT_IMAGE
           echo "unpatched sha256 : $(sha256sum kernel-unpatched | cut -d' ' -f1)"
 
           echo "=== kptools -p (no superkey, the same mode the app uses) ==="
@@ -682,9 +697,11 @@ jobs:
             exit 1
           fi
 
-          # back into the shape the boot image wants: gzip of (patched kernel || DTB)
-          gzip -n -9 -c kernel-patched > out/arch/arm64/boot/Image.patched.gz-dtb
+          # back into the exact shape the build produced: gzip(patched Image) then the DTB
+          gzip -n -9 -c kernel-patched > kernel-patched.gz
+          cat kernel-patched.gz kernel-trailing > out/arch/arm64/boot/Image.patched.gz-dtb
           cp kernel-patched out/arch/arm64/boot/kernel-patched
+          ls -l kernel-patched.gz out/arch/arm64/boot/Image.patched.gz-dtb
           ls -l out/arch/arm64/boot/Image.patched.gz-dtb
 
           echo "=== kptools report, the lines that matter ==="
