@@ -1,4 +1,4 @@
-name: Build A235F kernel (RWX off only) + boot.img
+name: Build A235F kernel (RWX off only, kptools-patched) + boot.img
 
 # Put this at .github/workflows/build-alloff.yml in your fork.
 #
@@ -49,10 +49,17 @@ name: Build A235F kernel (RWX off only) + boot.img
 #   - the run log and out/.config are uploaded as an artifact when the job fails, so a
 #     compile error can be read in full instead of from a pasted excerpt
 #
-# Actions -> "Build A235F kernel (RWX off only) + boot.img" -> Run workflow
-# Outputs: boot-custom-rwx-off.img, A235F-Ezzeldine-rwx-off.zip, Image,
-#          Image.gz-dtb, build.log, .config, stock-header.txt, new-header.txt
-# Artifact: a235f-rwx-off
+# Fifth stage, added after the kernel is built: the kernel is patched by kptools
+# (KernelPatch 0.14.0) with the arm64 kpimg, exactly as the app does it but with no
+# superkey, and the boot image is repacked by this repo's own magiskboot step rather
+# than by kptools' repack. That isolates whether the app's repack was what broke it.
+# The kernel config is not touched by that stage: the same RWX-off kernel goes in.
+#
+# Actions -> "Build A235F kernel (RWX off only, kptools-patched) + boot.img" -> Run workflow
+# Outputs: boot-custom-kp14.img, A235F-Ezzeldine-kp14.zip, Image,
+#          Image.patched.gz-dtb, kernel-patched, kptools.log, build.log, .config,
+#          stock-header.txt, new-header.txt
+# Artifact: a235f-kp14
 
 on:
   workflow_dispatch:
@@ -568,6 +575,67 @@ jobs:
           echo "Image        : $(stat -c%s out/arch/arm64/boot/Image) bytes"
           echo "Image.gz-dtb : $(stat -c%s out/arch/arm64/boot/Image.gz-dtb) bytes"
 
+      - name: Patch the kernel with kptools (KernelPatch 0.14.0)
+        run: |
+          set -e
+          set -o pipefail
+
+          KPVER=0.14.0
+          BASE=https://github.com/bmax121/KernelPatch/releases/download/$KPVER
+
+          # kptools-linux is linked against glibc 2.38 and ubuntu-22.04 ships 2.35, so it
+          # refuses to start here. kptools-linux-zig is the same tool, statically linked.
+          curl -sSL -o kptools "$BASE/kptools-linux"
+          chmod +x kptools
+          if ./kptools -v >/dev/null 2>&1; then
+            echo "kptools: kptools-linux runs on this runner"
+          else
+            echo "kptools: kptools-linux cannot run on this runner (glibc $(ldd --version | head -1 | awk '{print $NF}'), it needs 2.38) - using kptools-linux-zig"
+            curl -sSL -o kptools "$BASE/kptools-linux-zig"
+            chmod +x kptools
+          fi
+          curl -sSL -o kpimg "$BASE/kpimg-android"
+          ls -l kptools kpimg
+          file kptools kpimg || true
+
+          echo "=== kptools version ==="
+          ./kptools -v 2>&1 || true
+          echo "=== kpimg this build embeds ==="
+          ./kptools -l -k kpimg 2>&1 || true
+
+          # The app patches the kernel component of the boot image: the appended-DTB blob,
+          # decompressed. Reproduce exactly that input. kptools detects the appended DTB
+          # itself ("Detected DTB appended to kernel"), appends the kpimg payload and
+          # restores image_size over it, so the DTB handling stays kptools' own.
+          gzip -dc out/arch/arm64/boot/Image.gz-dtb > kernel-unpatched
+          echo "kernel-unpatched : $(stat -c%s kernel-unpatched) bytes"
+          echo "unpatched sha256 : $(sha256sum kernel-unpatched | cut -d' ' -f1)"
+
+          echo "=== kptools -p (no superkey, the same mode the app uses) ==="
+          ./kptools -p -i kernel-unpatched -k kpimg -o kernel-patched 2>&1 | tee kptools.log
+          if ! grep -q 'patch done' kptools.log; then
+            echo "::error::kptools did not report 'patch done' - the image was not patched."
+            exit 1
+          fi
+
+          ls -l kernel-unpatched kernel-patched
+          PATCHED=$(sha256sum kernel-patched | cut -d' ' -f1)
+          UNPATCHED=$(sha256sum kernel-unpatched | cut -d' ' -f1)
+          echo "patched sha256   : $PATCHED"
+          echo "unpatched sha256 : $UNPATCHED"
+          if [ "$PATCHED" = "$UNPATCHED" ]; then
+            echo "::error::the patched image is byte-identical to the unpatched one - kptools changed nothing."
+            exit 1
+          fi
+
+          # back into the shape the boot image wants: gzip of (patched kernel || DTB)
+          gzip -n -9 -c kernel-patched > out/arch/arm64/boot/Image.patched.gz-dtb
+          cp kernel-patched out/arch/arm64/boot/kernel-patched
+          ls -l out/arch/arm64/boot/Image.patched.gz-dtb
+
+          echo "=== kptools report, the lines that matter ==="
+          grep -E 'kernel version|version=|compile_time|map|anchor|image_size|DTB|dtb|no symbol|patch done|superkey|paging_init|CFI' kptools.log || true
+
       - name: Build boot.img and verify it
         run: |
           set -e
@@ -595,43 +663,54 @@ jobs:
           )
           cp work/header stock-header.txt 2>/dev/null || true
 
-          # --- swap in the appended-DTB kernel ---
-          # magiskboot does NOT re-compress a component that is already compressed,
-          # so Image.gz-dtb goes in exactly as built.
-          cp out/arch/arm64/boot/Image.gz-dtb work/kernel
-          ls -l work/kernel out/arch/arm64/boot/Image.gz-dtb
+          # --- swap in the kptools-patched, appended-DTB kernel ---
+          # Same kernel blob as before, with the kptools patch inside it, and repacked by
+          # this repo's own magiskboot step - not by kptools' repack. magiskboot does NOT
+          # re-compress a component that is already compressed, so the blob goes in as is.
+          cp out/arch/arm64/boot/Image.patched.gz-dtb work/kernel
+          ls -l work/kernel out/arch/arm64/boot/Image.patched.gz-dtb
 
           ( cd work
-            $MB repack ../stock-boot.img ../boot-custom-rwx-off.img
+            $MB repack ../stock-boot.img ../boot-custom-kp14.img
           )
-          ls -l boot-custom-rwx-off.img
+          ls -l boot-custom-kp14.img
 
           # --- verify by unpacking the result again ---
           ( cd verify
-            $MB unpack -h ../boot-custom-rwx-off.img
+            $MB unpack -h ../boot-custom-kp14.img
             echo "=== repacked components ==="; ls -l
             echo "=== repacked header ==="; cat header 2>/dev/null || true
           )
           cp verify/header new-header.txt 2>/dev/null || true
 
           KIN=$(sha256sum verify/kernel | cut -d' ' -f1)
-          IMG=$(sha256sum out/arch/arm64/boot/Image | cut -d' ' -f1)
-          GDTB=$(sha256sum out/arch/arm64/boot/Image.gz-dtb | cut -d' ' -f1)
-          echo "kernel inside new image : $KIN"
-          echo "built Image             : $IMG"
-          echo "built Image.gz-dtb      : $GDTB"
+          KINSZ=$(stat -c%s verify/kernel)
+          FULL=$(sha256sum kernel-patched | cut -d' ' -f1)
+          PRE=$(head -c "$KINSZ" kernel-patched | sha256sum | cut -d' ' -f1)
+          UNP=$(head -c "$KINSZ" kernel-unpatched | sha256sum | cut -d' ' -f1)
+          echo "kernel inside new image : $KIN ($KINSZ bytes)"
+          echo "patched blob            : $FULL"
+          echo "patched kernel prefix   : $PRE"
+          echo "unpatched kernel prefix : $UNP"
 
-          if [ "$KIN" = "$IMG" ]; then
-            echo "OK - the kernel unpacked back to the built Image (appended DTB split out into kernel_dtb)."
-            if [ -f verify/kernel_dtb ]; then
-              echo "kernel_dtb in image: $(stat -c%s verify/kernel_dtb) bytes"
-            fi
-          elif [ "$KIN" = "$GDTB" ]; then
-            echo "OK - the kernel is stored raw as Image.gz-dtb."
-          else
-            echo "::error::The kernel inside the repacked image matches neither the built Image nor Image.gz-dtb."
+          if [ "$KIN" = "$UNP" ]; then
+            echo "::error::the kernel inside the repacked image is the UNPATCHED kernel."
             exit 1
           fi
+          if [ "$KIN" = "$FULL" ]; then
+            echo "OK - the whole kptools-patched blob is stored in the image."
+          elif [ "$KIN" = "$PRE" ]; then
+            echo "OK - the kernel unpacked back to the kptools-patched image (appended DTB split out into kernel_dtb)."
+          else
+            echo "::error::the kernel inside the repacked image is not the kptools-patched kernel."
+            exit 1
+          fi
+          if [ -f verify/kernel_dtb ]; then
+            echo "kernel_dtb in image: $(stat -c%s verify/kernel_dtb) bytes"
+          fi
+          echo "=== the patched kernel differs from the built one, as it must ==="
+          echo "built Image          : $(sha256sum out/arch/arm64/boot/Image | cut -d' ' -f1)"
+          echo "patched kernel bytes : $(stat -c%s kernel-patched)  (unpatched: $(stat -c%s kernel-unpatched))"
 
           if [ -f work/ramdisk.cpio ] && [ -f verify/ramdisk.cpio ]; then
             R1=$(sha256sum verify/ramdisk.cpio | cut -d' ' -f1)
@@ -651,23 +730,25 @@ jobs:
         run: |
           set -e
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
-          cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
-          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine rwx-off|' ak3/anykernel.sh
+          cp out/arch/arm64/boot/Image.patched.gz-dtb ak3/Image.gz-dtb
+          sed -i 's|^kernel.string=.*|kernel.string=A235F Ezzeldine kp14 (kptools-patched)|' ak3/anykernel.sh
           sed -i 's|^do.devicecheck=1|do.devicecheck=0|' ak3/anykernel.sh
           sed -i 's|^do.systemless=1|do.systemless=0|' ak3/anykernel.sh
           sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' ak3/anykernel.sh
           sed -i 's|^IS_SLOT_DEVICE=1;|IS_SLOT_DEVICE=0;|' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../A235F-Ezzeldine-rwx-off.zip . -x '*.git*' && cd ..
+          cd ak3 && zip -r9 ../A235F-Ezzeldine-kp14.zip . -x '*.git*' && cd ..
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: a235f-rwx-off
+          name: a235f-kp14
           path: |
-            boot-custom-rwx-off.img
-            A235F-Ezzeldine-rwx-off.zip
+            boot-custom-kp14.img
+            A235F-Ezzeldine-kp14.zip
             out/arch/arm64/boot/Image
-            out/arch/arm64/boot/Image.gz-dtb
+            out/arch/arm64/boot/Image.patched.gz-dtb
+            kernel-patched
+            kptools.log
             build.log
             out/.config
             stock-header.txt
@@ -678,8 +759,9 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: a235f-rwx-off-failure-logs
+          name: a235f-kp14-failure-logs
           path: |
+            kptools.log
             build.log
             out/.config
           if-no-files-found: warn
