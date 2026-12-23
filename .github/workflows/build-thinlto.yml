@@ -538,7 +538,13 @@ jobs:
           # llvm-objcopy, llvm-objdump, llvm-readelf, llvm-size and llvm-strip.
           # CONFIG_LTO_CLANG depends on CC_IS_CLANG && LD_IS_LLD, so without it the
           # LTO symbols below cannot be set at all.
-          COMMON="-C $PWD O=$PWD/out DTC_EXT=$PWD/tools/dtc CONFIG_BUILD_ARM64_DT_OVERLAY=y ARCH=arm64 LLVM=1 CROSS_COMPILE=$CROSS_COMPILE CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
+          # LLVM=1 also sets HOSTCC=clang, and the only clang on PATH here is the Android
+          # cross toolchain clang, which has no host sysroot: the first build died on
+          # "scripts/basic/fixdep.c: fatal error: 'sys/types.h' file not found". So the
+          # host tools stay on the runner's gcc, and only the target compiler comes from
+          # the toolchain.
+          echo "host gcc : $(which gcc) - $(gcc --version | head -1)"
+          COMMON="-C $PWD O=$PWD/out DTC_EXT=$PWD/tools/dtc CONFIG_BUILD_ARM64_DT_OVERLAY=y ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ CROSS_COMPILE=$CROSS_COMPILE CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
           make -j$(nproc) $COMMON vendor/a23_eur_open_defconfig
           echo "=== effective .config (the bits that matter) ==="
           grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS|BUILD_ARM64_APPENDED_DTB_IMAGE)' out/.config || true
