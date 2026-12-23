@@ -544,7 +544,14 @@ jobs:
           # host tools stay on the runner's gcc, and only the target compiler comes from
           # the toolchain.
           echo "host gcc : $(which gcc) - $(gcc --version | head -1)"
-          COMMON="-C $PWD O=$PWD/out DTC_EXT=$PWD/tools/dtc CONFIG_BUILD_ARM64_DT_OVERLAY=y ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ CROSS_COMPILE=$CROSS_COMPILE CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
+          # This tree overrides CC at the bottom of the Makefile:
+          #   CC = $(PYTHON) $(srctree)/scripts/gcc-wrapper.py $(REAL_CC)
+          # so with LLVM=1 and no REAL_CC the wrapper is handed a compiler flag as its
+          # first argument, execs it, and the kconfig probes break ("init/Kconfig:17:
+          # syntax error"). REAL_CC is the compiler the wrapper execs, so it must point
+          # at the toolchain clang; LD/AR/NM/OBJCOPY/OBJDUMP/READELF/OBJSIZE/STRIP still
+          # come from the LLVM=1 branch.
+          COMMON="-C $PWD O=$PWD/out DTC_EXT=$PWD/tools/dtc CONFIG_BUILD_ARM64_DT_OVERLAY=y ARCH=arm64 LLVM=1 REAL_CC=$LLVMBIN/clang HOSTCC=gcc HOSTCXX=g++ CROSS_COMPILE=$CROSS_COMPILE CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
           make -j$(nproc) $COMMON vendor/a23_eur_open_defconfig
           echo "=== effective .config (the bits that matter) ==="
           grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS|BUILD_ARM64_APPENDED_DTB_IMAGE)' out/.config || true
