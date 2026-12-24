@@ -337,6 +337,21 @@ jobs:
           fi
           echo "defconfig now says: $(grep -E "^# $ONE is not set\$" $D)"
 
+          # sec_bootstat is a sub-feature of sec_debug: the code lives in
+          # drivers/samsung/debug/sec_bootstat.c, and its only callers
+          # (fs/pstore/ss_platform_log.c and init/main.c) are compiled in under
+          # CONFIG_SEC_BOOTSTAT alone. With SEC_DEBUG off the link failed on
+          # "ss_platform_log.c: undefined reference to sec_boot_stat_add", so this
+          # dependent symbol goes off with its parent. Same variant, one more line.
+          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
+            sed -i 's|^CONFIG_SEC_BOOTSTAT=y$|# CONFIG_SEC_BOOTSTAT is not set|' $D
+            if grep -qxE 'CONFIG_SEC_BOOTSTAT=y' $D; then
+              echo "::error::CONFIG_SEC_BOOTSTAT is still =y while SEC_DEBUG is off - the link would fail on sec_boot_stat_add again."
+              exit 1
+            fi
+            echo "defconfig now says: $(grep -E 'SEC_BOOTSTAT' $D)"
+          fi
+
           # SEC_BOOTSTAT's device-init-time accounting in init/main.c uses sec_debug types
           # and the DEVICE_INIT_TIME_100MS constant, which only exist when CONFIG_SEC_DEBUG
           # is on. With SEC_DEBUG off that block does not compile, so its guard gets the
@@ -784,6 +799,21 @@ jobs:
           ls -l A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip
           unzip -l A235F-Ezzeldine-plain-$SYMBOL.zip | head -20
           unzip -l A235F-Ezzeldine-kp-$SYMBOL.zip | head -20
+
+          # The run page renders this, so the artifact name, sizes, file list and
+          # digests can be read back without downloading the artifact.
+          {
+            echo "## a235f-pair-$SYMBOL"
+            echo ""
+            echo '```'
+            ls -l boot-plain-$SYMBOL.img boot-kp-$SYMBOL.img A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip kernel-plain-blob.gz-dtb kernel-kp-blob.gz-dtb kernel-patched out/arch/arm64/boot/Image
+            echo ""
+            sha256sum boot-plain-$SYMBOL.img boot-kp-$SYMBOL.img A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip
+            echo '```'
+            echo ""
+            echo "pair total bytes: $(stat -c %s A235F-Ezzeldine-plain-$SYMBOL.zip A235F-Ezzeldine-kp-$SYMBOL.zip | awk '{s+=$1} END {print s}')"
+            echo "kernel Image bytes: $(stat -c %s out/arch/arm64/boot/Image)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload
         uses: actions/upload-artifact@v4
