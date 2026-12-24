@@ -539,7 +539,13 @@ jobs:
             exit 1
           fi
 
-          make -j$(nproc) $COMMON > build.log 2>&1 || { echo "=== build failed, last 80 lines of build.log ==="; tail -80 build.log; exit 1; }
+          make -j$(nproc) $COMMON > build.log 2>&1 || {
+            echo "=== build failed: error lines from build.log ==="
+            grep -nE "error:|Error [0-9]|\*\*\*|undefined reference|No such file or directory" build.log | head -30
+            echo "=== first error with context ==="
+            grep -n -m2 -B8 -A12 "error:" build.log | head -80
+            exit 1
+          }
           echo "=== kernel release string ==="
           cat out/include/config/kernel.release 2>/dev/null || true
           echo "=== boot artefacts ==="
