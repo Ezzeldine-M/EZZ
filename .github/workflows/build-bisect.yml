@@ -337,6 +337,19 @@ jobs:
           fi
           echo "defconfig now says: $(grep -E "^# $ONE is not set\$" $D)"
 
+          # SEC_BOOTSTAT's device-init-time accounting in init/main.c uses sec_debug types
+          # and the DEVICE_INIT_TIME_100MS constant, which only exist when CONFIG_SEC_DEBUG
+          # is on. With SEC_DEBUG off that block does not compile, so its guard gets the
+          # extra condition. One line, only in this variant.
+          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
+            sed -i 's|^#ifdef CONFIG_SEC_BOOTSTAT$|#if defined(CONFIG_SEC_BOOTSTAT) \&\& defined(CONFIG_SEC_DEBUG)|' init/main.c
+            echo "init/main.c guard now: $(grep -n 'defined(CONFIG_SEC_DEBUG)' init/main.c | head -1)"
+            if ! grep -q 'defined(CONFIG_SEC_DEBUG)' init/main.c; then
+              echo "::error::the CONFIG_SEC_BOOTSTAT guard in init/main.c was not rewritten - refusing to build a tree that cannot compile."
+              exit 1
+            fi
+          fi
+
           # every other bisect symbol must still be exactly what the tree ships
           for OTHER in CONFIG_SEC_DEBUG CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
             if [ "$OTHER" = "$ONE" ]; then continue; fi
