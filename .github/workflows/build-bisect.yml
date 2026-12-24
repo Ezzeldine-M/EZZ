@@ -113,6 +113,7 @@ jobs:
       - name: Patch the tree
         run: |
           set -e
+          echo "SYMBOL=[$SYMBOL]"
           D=arch/arm64/configs/vendor/a23_eur_open_defconfig
 
           # KSU off - it is what caused the APatch/FolkPatch bootloops
@@ -338,7 +339,7 @@ jobs:
 
           # every other bisect symbol must still be exactly what the tree ships
           for OTHER in CONFIG_SEC_DEBUG CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
-            [ "$OTHER" = "$ONE" ] && continue
+            if [ "$OTHER" = "$ONE" ]; then continue; fi
             if ! grep -qxE "$OTHER=y" $D; then
               echo "::error::$OTHER is not =y in the defconfig - this build must leave everything except $ONE alone."
               exit 1
@@ -488,7 +489,7 @@ jobs:
           export LD_LIBRARY_PATH=$TC/llvm-arm-toolchain-ship/10.0/lib:$LD_LIBRARY_PATH
           mkdir -p out
           COMMON="-C $PWD O=$PWD/out DTC_EXT=$PWD/tools/dtc CONFIG_BUILD_ARM64_DT_OVERLAY=y ARCH=arm64 CROSS_COMPILE=$CROSS REAL_CC=$CC CLANG_TRIPLE=aarch64-linux-gnu- CONFIG_SECTION_MISMATCH_WARN_ONLY=y"
-          make -j$(nproc) $COMMON vendor/a23_eur_open_defconfig
+          make -j$(nproc) $COMMON vendor/a23_eur_open_defconfig 2>&1 | tail -60
           echo "=== effective .config (the bits that matter) ==="
           grep -E 'CONFIG_(SECURITY_DEFEX|KDP_CRED|KDP_NS|KSU|KALLSYMS|BUILD_ARM64_APPENDED_DTB_IMAGE)' out/.config || true
 
@@ -521,7 +522,7 @@ jobs:
           fi
           echo "=== every other bisect symbol must still be =y ==="
           for OTHER in CONFIG_SEC_DEBUG CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
-            [ "$OTHER" = "$ONE" ] && continue
+            if [ "$OTHER" = "$ONE" ]; then continue; fi
             if grep -qxE "$OTHER=y" out/.config; then
               echo "$OTHER=y   <-- left alone, as intended"
             else
@@ -538,7 +539,7 @@ jobs:
             exit 1
           fi
 
-          make -j$(nproc) $COMMON 2>&1 | tee build.log
+          make -j$(nproc) $COMMON > build.log 2>&1 || { echo "=== build failed, last 80 lines of build.log ==="; tail -80 build.log; exit 1; }
           echo "=== kernel release string ==="
           cat out/include/config/kernel.release 2>/dev/null || true
           echo "=== boot artefacts ==="
