@@ -350,6 +350,28 @@ jobs:
             fi
           fi
 
+          # The panel debug code defines ss_register_dpci() under CONFIG_SEC_DEBUG but
+          # calls it under CONFIG_SEC_PARAM, so with SEC_DEBUG off the call has no
+          # definition and clang stops on -Wimplicit-function-declaration. Give the call
+          # the same condition as the definition.
+          if [ "$ONE" = "CONFIG_SEC_DEBUG" ]; then
+            python3 - <<'FIX_DPCI'
+          import pathlib
+          import re
+
+          path = pathlib.Path("techpack/display/msm/samsung/ss_dsi_panel_debug.c")
+          text = path.read_text()
+          new, n = re.subn(
+              r"#if IS_ENABLED\(CONFIG_SEC_PARAM\)\n(\s*)ss_register_dpci\(vdd\);",
+              "#if IS_ENABLED(CONFIG_SEC_PARAM) && IS_ENABLED(CONFIG_SEC_DEBUG)\n\\1ss_register_dpci(vdd);",
+              text)
+          if n != 1:
+              raise SystemExit("::error::the ss_register_dpci call site is not where it was expected (%d matches) - refusing to build" % n)
+          path.write_text(new)
+          print("guarded the ss_register_dpci call in ss_dsi_panel_debug.c")
+          FIX_DPCI
+          fi
+
           # every other bisect symbol must still be exactly what the tree ships
           for OTHER in CONFIG_SEC_DEBUG CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
             if [ "$OTHER" = "$ONE" ]; then continue; fi
