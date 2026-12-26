@@ -1,4 +1,4 @@
-# EZZ
+# Ezzeldine-kernel
 
 Linux 4.19 kernel for the Samsung Galaxy A23 4G (SM-A235F), maintained by Ezzeldine.
 
