@@ -121,8 +121,15 @@ jobs:
           sed -i 's|^CONFIG_KSU_MANUAL_HOOK=y|# CONFIG_KSU_MANUAL_HOOK is not set|' $D
           sed -i 's|^source "drivers/kernelsu/Kconfig"|# removed: kernelsu dir absent|' drivers/Kconfig
 
-          # kernel name
+          # kernel name: the defconfig already ships CONFIG_LOCALVERSION="-Ezzeldine".
+          # The sed keeps that true if the line is ever edited again, and the check below
+          # proves the value the build actually uses, instead of looking for an old name.
           sed -i 's|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION="-Ezzeldine"|' $D
+          if ! grep -qx 'CONFIG_LOCALVERSION="-Ezzeldine"' $D; then
+            echo '::error::the defconfig does not end up with CONFIG_LOCALVERSION="-Ezzeldine" - refusing to build a kernel with the wrong name.'
+            exit 1
+          fi
+          echo "kernel name: $(grep -E '^CONFIG_LOCALVERSION=' $D)"
 
           # smaller + faster
           sed -i 's|^CONFIG_DEBUG_INFO=y|# CONFIG_DEBUG_INFO is not set|' $D
@@ -569,6 +576,13 @@ jobs:
             FAIL=1
           else
             echo "CONFIG_STRICT_KERNEL_RWX is off"
+          fi
+          echo "=== the kernel name must be -Ezzeldine ==="
+          if grep -qx 'CONFIG_LOCALVERSION="-Ezzeldine"' out/.config; then
+            echo 'CONFIG_LOCALVERSION="-Ezzeldine"   <-- as intended'
+          else
+            echo "::error::out/.config does not carry CONFIG_LOCALVERSION=\"-Ezzeldine\" - the kernel would ship with the wrong name."
+            FAIL=1
           fi
           echo "=== every other bisect symbol must still be =y ==="
           for OTHER in CONFIG_SEC_DEBUG CONFIG_SEC_SYSUP CONFIG_SEC_PARAM CONFIG_KNOX_NCM CONFIG_ARM64_PAN CONFIG_ARM64_SW_TTBR0_PAN; do
